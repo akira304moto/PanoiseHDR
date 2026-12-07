@@ -1,291 +1,221 @@
 # PanoiseHDR
 
-[English](README_EN.md)
+English | [中文](README_ZH.md)
 
-一款基于 SwiftUI 与 Metal 原生构建的 **macOS 15+ 全景照片拼接与 HDR 合成应用**。全链路采用 Display P3 浮点色域并完整支持 iPhone Adaptive HDR 增益图，仅需 Xcode Command Line Tools 即可编译打包，无第三方依赖。
+A native **macOS 15+ panorama stitching and HDR compositing app** built with SwiftUI and Metal. It processes the entire pipeline in Display P3 floating point with full support for iPhone Adaptive HDR gain maps, and builds with Xcode Command Line Tools alone (zero third-party dependencies).
 
-## 系统要求与构建
+## Requirements & Build
 
-* **操作系统**：macOS 15.0 或更高版本
+* **Operating System**: macOS 15.0 or later
+* **Build Tools**: Xcode Command Line Tools only (`xcode-select --install`); full Xcode is not required
 
-
-* **编译环境**：仅需 Xcode Command Line Tools（`xcode-select --install`），无需安装完整 Xcode
-
-```
-./build.sh                 # 编译当前架构并生成 build/PanoiseHDR.app
-UNIVERSAL=1 ./build.sh     # 编译 Apple Silicon + Intel 通用二进制
+```bash
+./build.sh                 # Build for current architecture → build/PanoiseHDR.app
+UNIVERSAL=1 ./build.sh     # Build Apple Silicon + Intel universal binary
 open build/PanoiseHDR.app
-
 ```
 
-> **开发说明**：Command Line Tools 不包含 SwiftUI 宏插件，项目代码不使用 `@State` / `@Observable` 宏，所有界面状态统一托管在 `AppModel`（`ObservableObject`）中。
+> **Development Note**: Because Command Line Tools do not include SwiftUI macro plugins, the codebase avoids `@State` / `@Observable` macros and manages all UI state in `AppModel` (`ObservableObject`).
 
-### 应用图标
+### App Icon
 
-`Resources/AppIcon.icns` 由 CoreGraphics 代码绘制并通过 `iconutil` 打包，修改设计后重新运行即可：
+`Resources/AppIcon.icns` is drawn programmatically with CoreGraphics and packaged via `iconutil`. Regenerate it after any icon edits:
 
-```
+```bash
 swift Tools/MakeIcon.swift Resources/AppIcon.icns
-
 ```
 
-## 使用指南
+## Usage Guide
 
-### 1. 导入照片与合成
+### 1. Import & Stitch
 
-1. 将照片或包含照片的文件夹拖入主窗口（或拖到 Dock 图标上、点击工具栏「+」）。
+1. Drag photos or a folder of photos into the main window (or onto the Dock icon, or click **+** in the toolbar).
+2. In the left sidebar, choose the projection (Auto / Planar / Cylindrical / Spherical), output resolution, and processing options (Pre-Render Adjustment, Exposure Recovery, Deband), then click **Stitch Panorama** or press `Return`. Exposure and color differences between frames are always matched automatically.
+3. While stitching, the action button switches to **Stop Stitching**.
 
-2. 在左侧栏选择投影方式（自动 / 平面 / 柱面 / 球面）、输出分辨率及处理选项（渲染前校正、曝光复原、消除色彩断层），点击「合成全景」或直接按 `Return`。照片间的曝光与色彩差异始终自动匹配。
+### 2. Pre-Render Adjustment (On by Default)
 
-3. 合成过程中按钮切换为「停止合成」。
+When **Geometry → Pre-Render Adjustment** is enabled, stitching pauses after feature registration and alignment so you can refine geometry directly on a fast low-resolution draft (simple feathering, without exposure compensation or seam optimization):
 
-### 2. 渲染前校正（默认开启）
+* **Rotation Slider**: Fine-tune horizon level.
+* **Horizon Curve**: Press and drag vertically anywhere on the image to shape a smooth vertical-shift curve. Drag anchors horizontally to reposition them, or double-click an anchor to delete it.
+* Clicking **Confirm & Render** (or pressing `Return`) folds the adjustment directly into the canvas-to-projection coordinate mapping (rotate around center, then apply per-column vertical shift). Optical flow, seam finding, and blending sample directly from the source photos onto the adjusted canvas, eliminating double-resampling blur and placing seams on the final geometry.
 
-在侧栏「几何 → 渲染前校正」开启时，特征配准与拼接点求解完成后会暂停，在低分辨率草图（简单羽化，不含曝光补偿与接缝优化）上直接调整：
+### 3. Preview, Zoom & Cropping
 
-* **旋转滑块**：微调画面水平度。
+* **Zoom & Pan**: Fits to page width by default (also the minimum zoom). Pinch on a trackpad or press `⌘=` / `⌘-` to zoom up to 4×, `⌘0` to reset to fit width, and scroll to pan. Crop handles remain draggable while zoomed in, with deltas computed in canvas coordinates.
+* **Adaptive Handle Sizing**: Crop handles inversely scale with zoom to maintain a consistent on-screen size. On very wide panoramas with a narrow crop box, handles automatically shrink along the short side and limit corner hit zones so they never obscure an entire edge.
+* **Auto-Fit Mode (Default)**:
+  * Automatically eliminates all transparent borders by maximizing $\text{width}^3 \times \text{height}$ for the largest inscribed opaque rectangle.
+  * **Drag & Edge Locking**: Dragging an edge or corner constrains movement to the opaque region (clamping at the farthest feasible boundary) while recalculating optimal positions for unlocked edges in real time. Dragged edges automatically **lock** so subsequent edge drags or rotations leave them fixed (if a rotation makes a locked edge infeasible, it unlocks and falls back to full auto-fit).
+  * **Double-Click to Expand**: Double-clicking an edge or corner pushes it out to the opaque boundary and **unlocks** it while keeping all other edges in place.
+  * Switching crop modes, re-stitching, or applying a horizon curve clears all edge locks.
+* **Manual Mode**: Freely drag any edge, corner, or the entire crop rectangle without opaque-region constraints.
 
-* **地平线曲线**：按住并上下拖动画面生成竖直位移曲线，锚点支持左右拖动与双击删除。
+### 4. Post-Render Rotation & Horizon Curve
 
-* 点击「确定并渲染」（或按 `Return`）后，校正直接并入「画布坐标 → 全景投影坐标」映射（先绕中心旋转，再按列竖直平移），光流、接缝与融合均直接从源照片采样到校正后的画布，消除「先渲染再旋转」带来的二次重采样模糊，接缝也落在最终几何上。
+* **Rotation** (button next to the crop mode toggle): Opens a precision bottom dial (`-3°` to `+3°`, `6°` span, `~0.014°/pt`, snaps near `0°`, with a **Reset** button) and overlays a horizontal/vertical alignment grid while dragging. The canvas rotates around its center and expands to the rotated bounding box so nothing is clipped; the crop box updates live according to the active crop mode.
+* **Horizon Adjustment** (**Horizon** button in the preview bottom bar): Overlays a sparse reference grid on the low-res preview (temporarily hiding the crop box to prevent accidental drags). Drag vertically to build a **shape-preserving cubic interpolation** curve across the canvas width (endpoints default to 0, and anchors can be dragged all the way to the left/right edges without overshoot). Maximum shift is 4% of canvas height, drag sensitivity is 1/4 of screen displacement, and each column shifts purely vertically so vertical structures stay straight. Releasing a drag, double-clicking an anchor, or clearing the curve updates the full preview, crop, and export in real time, combined with rotation into a single resampling pass.
 
-### 3. 全景预览、缩放与裁剪
+### 5. Export
 
-* **缩放与平移**：默认缩放到页宽（同时作为最小缩放）；支持触控板捏合或 `⌘=` / `⌘-` 放大缩小（最大 4×）、`⌘0` 回到页宽，滚动平移。放大后仍可直接拖动裁剪框的边与角，位移按画布坐标计算。
+* Press `⌘E` or `Return` to export (the button changes to **Stop Export** while saving). HDR previews are shown on EDR-capable displays; SDR displays preview the SDR base image.
+* **Default Save Location**: The save panel defaults to the folder containing the first source photo and suggests `<first_photo_name>_pano.<ext>` (or `<first_photo_name>_全景.<ext>` in Chinese).
+* **Atomic Safe Write**: Encoding runs entirely in a system temporary directory (preventing ImageIO dot-prefixed temp files from triggering iCloud Drive hidden-flag glitches), then atomically moves the completed file into place so cancelling never leaves partial files or overwrites existing ones.
+* **Non-Destructive Re-Export**: Changing format (HEIC / JPEG), bit depth (Auto / 8-bit / 10-bit), or quality only affects export—no re-stitching required.
 
-* **自适应手柄尺寸**：裁剪手柄按放大倍数反向缩放，放大预览时在屏幕上的视觉尺寸保持一致；当全景图很长、裁剪框在屏幕上较窄时，手柄会按短边自动缩小并限制四角响应范围，避免遮挡整条边。
+## Keyboard Shortcuts
 
-* **边界自适应模式（默认）**：
+| Shortcut | Action |
+| --- | --- |
+| `Return` | Start stitching / Confirm pre-render adjustment / Export panorama (context-aware) |
+| `Esc` | Stop stitching / Stop export / Clear photo list when idle |
+| `⌘ E` | Export panorama |
+| `⌘ =` / `⌘ -` / `⌘ 0` | Zoom in / Zoom out / Fit to width |
+| `⌘ Z` / `⇧ ⌘ Z` | Undo / Redo crop and geometry edits |
 
-  * 自动去除所有透明区域，以「宽³·高」为评分宽度优先求取最优内接矩形。
-
-  * **拖动与锁边**：拖动某条边或角时，被拖动的边仅在不透明区域内移动（拖过头自动停在最远可行位置），其余边实时在不透明区域内重算最优范围。拖过的边会被自动**锁住**，之后拖动其他边或旋转校正时固定不动（仅未锁的边自适应；旋转后若锁住的边无法容纳，则自动解锁退回完全自适应）。
-
-  * **双击推边**：双击某条边（或角）只将其推向不透明区域边界并**同时解锁**该边，其余边保持原位。
-
-  * 切换裁剪模式、重新拼接或应用地平线曲线后，全部锁边自动解除。
-
-* **手动模式**：自由拖动任意边、角或整体移动裁剪框，不受不透明区域限制。
-
-### 4. 预览旋转校正与地平线曲线
-
-* **旋转校正**（裁剪模式开关右侧按钮）：展开底部精密刻度尺（范围 `-3°` 至 `+3°`，整尺 `6°`，约 `0.014°/点`，`0°` 附近自动吸附，支持「还原」归零）；拖动时叠加水平/垂直参考网格。画布绕中心旋转并取旋转后内容的外接框，内容不被裁出画面；裁剪框随当前模式实时更新（边界自适应重算最优边界，手动模式保持相对中心不动）。
-
-* **手动地平线校正**（预览底栏「地平线校正」）：在低分辨率预览上叠加稀疏参考网格（临时关闭裁剪框避免误触），按住画面上下拖动即可通过**保形三次插值**生成沿画布宽度的竖直位移曲线（两端默认为 0，锚点可拖至最左/最右边缘独立控制边缘位移而不产生尖峰）。位移上限为画布高度的 4%，手柄拖动量折算为 1/4 画面位移，每列仅做竖直平移确保竖直线保持笔直。每次松手、双击删除锚点或清除曲线均实时应用到完整预览、裁剪与导出，并入旋转的同一次重采样。
-
-### 5. 导出保存
-
-* 按 `⌘E` 或 `Return` 导出（导出中按钮变为「停止导出」）。仅在支持 EDR 的显示器上预览 HDR，SDR 屏幕预览 SDR 基础图。
-
-* **默认导出位置**：保存面板默认定位至第一张照片所在目录，并自动建议 `<首张照片名>_全景.<格式>`（英文界面为 `<first_photo_name>_pano.<ext>`）。
-
-* **原子安全写入**：编码全程在系统临时目录进行（避免 ImageIO 创建点开头临时文件触发 iCloud 同步目录误标隐藏导致文件“消失”），写完并确认无隐藏标记后再原子移入目标路径，中途停止不会留下残缺文件或覆盖已有文件。
-
-* **无损二次调整**：修改输出格式（HEIC / JPEG）、位深（自动 / 8 位 / 10 位）与质量只影响导出，无需重新合成。
-
-## 常用快捷键
-
-| 快捷键 | 功能 | 
-| ----- | ----- | 
-| `Return` | 开始合成 / 渲染前确认并渲染 / 导出全景（随当前阶段切换） | 
-| `Esc` | 合成中停止合成 / 导出中停止导出 / 空闲时清空全部照片 | 
-| `⌘ E` | 导出全景图 | 
-| `⌘ =` / `⌘ -` / `⌘ 0` | 放大预览 / 缩小预览 / 恢复适配页宽 | 
-| `⌘ Z` / `⇧ ⌘ Z` | 撤销 / 重做裁剪与几何操作 | 
-
-## 处理管线与算法详解
+## Pipeline & Algorithms
 
 ```
-读取解码 → 特征配准与平差 → 水平校正与投影 → 局部视差对齐 → 曝光与 HDR 统一 → 动态规划接缝 → Metal 多频段融合（与可选去色带）→ 边界求解与导出
-
+Decode → Feature Registration & Bundle Adjustment → Leveling & Projection → Local Parallax Alignment → Exposure & HDR Unification → Dynamic-Programming Seams → Metal Multi-Band Blending (+ Optional Deband) → Crop Solver & Export
 ```
 
-### 1. 读取与解码（`ImageIO.swift`）
+### 1. Decode (`ImageIO.swift`)
 
-* 通过 CoreImage 解码并应用 EXIF 方向；SDR 基础图与 HDR（`expandToHDR` 展开增益图）分别解码至 **Display P3 浮点**。
+* Decodes photos via CoreImage with EXIF orientation applied; both the SDR base image and HDR (`expandToHDR` gain map expansion) are rendered into **Display P3 floating point**.
+* Simultaneously generates a **full-resolution grayscale image** (for subpixel refinement) and a **~1/4-resolution image** (for feature extraction, exposure solving, and optical flow).
 
-* 同步生成**全分辨率灰度图**（供亚像素精化使用）与约 **1/4 分辨率低清图**（供特征提取、曝光求解与光流估计使用）。
+### 2. Registration & Bundle Adjustment (`Features.swift` / `Registration.swift`)
 
-### 2. 配准与光束法平差（`Features.swift` / `Registration.swift`）
+* **Feature Matching**: Extracts corners and descriptors on a cylindrical pre-projection → RANSAC pure-rotation model → guided re-matching around the candidate rotation with probabilistic verification to reject false matches.
+* **Initial Spanning Tree**: Builds a maximum spanning tree weighted by inlier count to chain initial camera rotations into a shared coordinate frame.
+* **Parallax-Aware Bundle Adjustment**: Jointly optimizes camera rotations, focal lengths, and per-correspondence inverse depth with a **Huber robust kernel**:
+  * Handheld rotation introduces near-field parallax when the lens is offset from the pivot axis. Modeling inverse depth absorbs foreground parallax so camera rotations lock onto distant structure instead of tilting horizons.
+  * A `0.02` ridge regularization on inverse depth prevents depth/rotation gauge drift without suppressing parallax absorption.
+* **Full-Resolution Subpixel Refinement**: Uses the global model to predict perspective warp, runs **Lucas–Kanade subpixel refinement** on features and an overlap grid at full resolution, and performs two additional bundle-adjustment passes.
 
-* **特征匹配**：在柱面预投影上提取角点与描述子 → RANSAC 求解纯旋转模型 → 按候选旋转引导重新匹配，并执行概率验证剔除错配。
+### 3. Leveling & Projection (`Registration.swift` / `PreRender.swift`)
 
-* **初始串联**：按匹配内点数构建最大生成树，将各张照片的初始旋转串联到统一坐标系。
+* **Camera Wave Correction**: Fits the panning axis (plane normal of camera x/z axis circles), invariant to overall pitch and roll.
+* **Vertical-Line Leveling**: Extracts straight edges (building corners, pillars) across frames. Each edge and optical center defines a plane that must contain the true vertical direction; robust solving corrects residual tilt (automatically skipped if too few vertical lines are found).
+* **Automatic Projection**: Uses **Planar** when horizontal FOV ≤ 30° (straight lines, minimal edge stretch), **Cylindrical** for wider horizontal pans, and **Spherical** when vertical FOV is also wide.
 
-* **含视差的光束法平差**：联合优化各相机旋转、焦距与对应点逆深度，采用 **Huber 鲁棒核**：
+### 4. Local Parallax Alignment (`Flow.swift`)
 
-  * 手持拍摄时镜头偏离转轴会产生近景视差；为每个对应点引入逆深度以吸收视差，使相机旋转主要由远景决定，避免海平面被近景树木拉歪。
+Handles residual handheld foreground/background parallax that a single rotation cannot resolve:
 
-  * 逆深度附加 `0.02` 的岭正则项，防止逆深度与旋转幅度互相抵换导致画面横向压窄，同时避免过大压制视差吸收能力。
+* **Dense Overlap Optical Flow**: Pyramid Lucas–Kanade dense flow across each overlapping image pair.
+* **Geometric & Directional Constraints**:
+  * **Horizontal-only displacement**: Handheld parallax is predominantly lateral; filtering diagonal/vertical components prevents moving waves from bending horizons.
+  * **Windowed large-scale vertical smoothing**: Vertical smoothing (`σ = 300`, max window radius `500` rows) prevents abrupt foreground/background jumps from curving vertical facades into S-shapes while avoiding distant towers mixing with foreground below.
+  * **Confidence & Extrapolation**: Combines forward-backward consistency, texture strength, and post-warp agreement into per-pixel weights smoothed via two-scale normalized convolution.
+  * **Three-Way Overlaps & Determinism**: Only the two highest-weight frames align in triple overlaps (preventing internal seams); pairs fully covered by a third frame are skipped; pairwise fields are solved independently and accumulated in deterministic order for **bit-identical** results.
+* **Pairwise Verification & Symmetric Split**: Adopted only when textured-region error drops by **> 15%**; displacement is split 50/50 between the two frames and smoothly tapers to 0 at overlap boundaries.
+* **Seam-Band Fine Flow**: Validates each `13×13` window along seam corridors for structure and error reduction before applying light vertical smoothing (`σ = 60`, radius `180`) on horizontal shifts while leaving vertical shifts unsmoothed for crisp railing/wire alignment.
 
-* **全分辨率亚像素精化**：利用全局模型预测透视形变，在全分辨率灰度图上对特征点与重叠区网格执行 **Lucas–Kanade 亚像素精化**，随后再执行两轮光束法平差。
+### 5. Exposure Matching, Exposure Recovery & HDR Unification (`Exposure.swift`)
 
-### 3. 水平校正与投影（`Registration.swift` / `PreRender.swift`）
+* **Per-Channel Sparse Grid**: Fits a `16×12` smooth RGB gain field per frame in log space via IRLS + sparse conjugate gradient, automatically down-weighting parallax/content mismatches to avoid halos around trees.
+* **Two Exposure Modes (Sidebar "Exposure Recovery" Toggle)**:
+  * **Off (Default)**: Unifies overlap exposure, relaxes large-scale gains back by 80% (`relaxExposure`) while keeping overlaps seamless, and anchors highlights (`anchorHighlights`, gain ≤ 1) to preserve the original scene's macro tonal gradient.
+  * **On (Exposure Recovery)**: Skips large-scale relaxation to undo smartphone auto-exposure brightening on dark sides, paired with:
+    * **EXIF Exposure Trend (`exifTrend`)**: When EXIF exposure spread exceeds 1 EV (full strength ≥ 1.8 EV) in non-bright-daylight scenes (max BV < 10.5), smooths EXIF vs. solved gain residuals (`σ = canvas long edge / 16`) and restores up to `0.5` EV of macro tonal gradient.
+    * **EXIF-Scaled Darkening**: Highlight anchoring scales by `clamp((ΔEV - 0.1) / 0.4, 0, 1)` so AE-locked sets stay at original brightness.
+    * **Highlight Gauge (`gaugeToHighlights`)**: Anchors the 98th percentile of bright-pixel (luma ≥ 0.45) log gains to 0 so skies never blow out.
+    * **Adaptive Soft Shoulder (`rangeShoulder`)**: $C^1$-continuous monotonic compression $f(m) = \text{knee} + \frac{m - \text{knee}}{1 + a(m - \text{knee})}$ scaled uniformly across RGB to preserve hue, recording compressed headroom back into the HDR ratio.
+    * **Highlight Preservation & Light/Surface Separation**: Uses max-channel brightness, dual morphological openings, 8-connected diffusion, and iPhone gain-map headroom curves to separate emissive lights from lit surfaces. Exposes **Light Brightness (default 80%)** and **Surface Brightness (default 75%)** sliders (40%–100%, step 5%) plus **peak boost** for bright LEDs.
+* **HDR Headroom Unification**: Applies the same smooth-field solver to unify per-frame HDR/SDR ratios across overlaps.
 
-* **相机姿态校平**：拟合摇摄转轴（各相机 x、z 轴端点所在圆的平面法向），不受整体俯仰与横滚影响。
+### 6. Seam Optimization & Feathering (`Seams.swift`)
 
-* **画面竖直线微调**：提取各张图中的笔直边缘（楼边、柱子等），每条直线与光心确定一个平面，利用「竖直线所在平面必包含真实竖直方向」的几何约束鲁棒求解并修正微小倾角（竖直线过少或方向单一时自动跳过）。
+* Initializes pixel ownership by distance to valid image borders, then searches minimum-cost seams inside overlap corridors via **dynamic programming** (allowing multi-pixel horizontal steps to route around treetops and combining fine detail with `16 / 64` px regional differences to avoid moving waves or pedestrians).
+* Applies two-pass box-blur feathering (~`10 px` radius scaled with output, ~`20 px` transition) to seam masks before blending to prevent hard cuts across fine water ripples.
 
-* **自动投影选择**：总水平视角 ≤ 30° 自动选用**平面投影**（直线笔直、边缘拉伸小）；更宽的水平摇摄选用**柱面投影**；垂直视角范围也较大时选用**球面投影**。
+### 7. GPU Multi-Band Blending & Debanding (`Render.swift` / `GPU.swift` / `Deband.swift`)
 
-### 4. 局部视差对齐（`Flow.swift`）
+* **Metal GPU Acceleration**: Per-pixel inverse projection, parallax shift, bicubic resampling, exposure gains, seam lookup, and **up to 11-level Laplacian pyramid blending** run in Metal compute shaders, blending 3 SDR channels and 1 log2 HDR/SDR ratio channel simultaneously using zero-copy shared CPU/GPU memory. Falls back to an identical CPU path if no GPU is available.
+* **Optional Flat-Area Debanding (`Deband.swift`, off by default)**: Classifies flat sky (`≤ 0.3` levels) vs. textured areas (`≥ 0.45` levels) in `4×4` blocks, applies 3-pass normalized box blur exclusively on flat blocks (equivalent `σ ≈ 48 px`), and replaces only eroded flat neighborhoods within `≤ 2` levels of the local mean. When Bit Depth is set to Auto with Deband enabled, HEIC automatically exports in **10-bit**.
 
-针对手持移动拍摄时远近景物无法靠单一旋转对齐的问题：
+### 8. Crop Solver & HDR Export (`CropSolver.swift` / `ImageIO.swift` / `Result.swift`)
 
-* **重叠区稠密光流**：对每对相邻图像的重叠区域计算金字塔 Lucas–Kanade 稠密光流。
+#### Opaque Crop Solver & Rotation Mapping
 
-* **几何与方向约束**：
+* Discretizes the canvas onto a grid (up to `2400` cells on the long edge unrotated; `900` cells when rotated for real-time handle responsiveness) and solves the optimal opaque rectangle ($\text{width}^3 \times \text{height}$) via a **histogram stack algorithm** supporting free, single-edge, corner, and opposite-edge locks, followed by pixel-exact trimming for zero transparent pixels.
+* Rotated output maps back via $p = R(-\theta)(p' - c_1) + c_0$ requiring all four bilinear neighbors to be valid; `0°` output is bit-identical to unrotated export.
 
-  * **仅保留水平分量**：手持视差主要来自左右平移，滤除斜向与竖直分量避免水波运动拉弯海平面。
+#### Custom Adaptive HDR Gain Map & Encoding
 
-  * **有限窗口大尺度竖直平滑**：沿竖直方向施加 `σ = 300`、窗口半径上限 `500` 行的平滑，既防止前景树木与远处建筑的视差突变将楼边/窗列扭成 S 形，也避免无限大窗口把远处高塔与下方前景混在一起导致塔身弯曲。
+* **Custom Gain Map (`makeISOGainMap`)**: Computes the gain map directly from the stitching `hdrOffset = 1/64` and blended HDR/SDR ratio, calibrated to the `0.01%–99.99%` range with triangular dithering before quantization and `AlternateHeadroom` set to $\log_2$ of the 99.99th percentile HDR peak—avoiding dark-end banding caused by CoreImage's default `1e-5` offset.
+* **HEIC**: Outputs an SDR primary image (tiled at ≤ `2048 px` via ImageIO to stay within HEVC frame limits) + half-resolution Adaptive HDR gain map. Auto bit depth inspects sources (8-bit if all sources are 8-bit; 10-bit for higher bit depth, unknown sources, or when Deband is enabled).
+* **JPEG**: Independent 8-bit dithered primary and gain-map streams (no transparency).
+* **Metadata**: Inherits EXIF / GPS / TIFF / IPTC metadata from the frame closest to the panorama center, updates dimensions/orientation, and sets `CompositeImage = 2`.
 
-  * **可信度与外推**：结合正反向一致性、纹理强度与对齐后吻合度计算逐点权重，通过小/大双尺度归一化卷积完成平滑与外推。
+#### Quality & File Size Reference
 
-  * **三图重叠与确定性**：三图重叠处仅由权重最高的两张对齐并平滑过渡，防止图内撕出直缝；被第三张完全覆盖的重叠对直接跳过；各对位移场先独立求完再按固定顺序累加，确保相同输入每次输出**逐位一致**。
+The quality slider is calibrated to JPEG (default 80%). HEIC maps to perceptually equivalent MS-SSIM quality via `OutputFormat.encoderQuality` (sizes include HDR gain maps; HEIC is typically 20%–35% smaller than JPEG at equal visual quality):
 
-* **整对验证与双向分摊**：对齐后有纹理区域的差异必须下降 **15% 以上**才采用，否则整对放弃（防止水面或重复纹理错配生效）；采用时两张图各向对方移动一半，并向重叠区边缘平滑衰减至 0。
+| Slider (JPEG Quality) | 30% | 50% | 60% | 70% | 80% | 90% | 95% |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **HEIC Encoder Quality** | 0.18 | 0.39 | 0.45 | 0.51 | 0.54 | 0.56 | 0.57 |
+| **HEIC / JPEG Size Ratio** | 76% | 80% | 79% | 74% | 72% | 65% | 67% |
 
-* **接缝窄带精细光流**：
+## Memory Control & Debug Variables
 
-  * 先整条验证，再在每点 `13×13` 窗口内单独校验结构强度与对齐改善幅度，不达标处权重置 0，避免水面等弱结构区域被扭成漩涡。
+* **Immediate Large-Buffer Reclamation**: `Info.plist` sets `MallocLargeCache=0` via `LSEnvironment` so multi-GB image planes and pyramids are returned to macOS immediately after stitching (`build.sh` runs `lsregister -f` to refresh Launch Services).
+* **Force CPU Path**: Launch with `PANO_NOGPU=1` to bypass Metal GPU and verify bit-level agreement with the CPU path.
 
-  * 对「权重 × 水平位移」沿竖直方向做轻度平滑（`σ = 60` 行、半径 `180` 行）防止沿楼立面出现窗列波浪；竖直位移不平滑以保留护栏、电线错台的精确对齐。
+## Shooting Tips
 
-### 5. 曝光匹配、曝光复原与 HDR 强度统一（`Exposure.swift`）
+* Rotate around the lens optical center horizontally and minimize side-stepping.
+* Keep **30%–50%** overlap between adjacent frames.
+* Lock exposure and focus (**AE/AF Lock**) before panning for the smoothest tonal transitions.
 
-* **稀疏网格分通道求解**：为每张图建立 `16×12` 的 RGB 分通道平滑增益场，在对数域使用迭代重加权最小二乘（IRLS）与稀疏共轭梯度法求解，自动降低近景视差等内容差异的权重以避免树边光晕。
+## Tuning & Validation Log
 
-* **两种曝光模式（侧栏「曝光复原」开关）**：
+See [TUNING.md](TUNING.md) (Chinese).
 
-  * **关闭（默认模式）**：统一重叠区曝光后，通过 `relaxExposure` 将大尺度增益退回 80%（同一画布位置所有照片乘同值，重叠处仍无缝），再以亮部为基准平移（`anchorHighlights`，增益不超过 1），保留原片大尺度明暗走势。
-
-  * **开启（曝光复原）**：不退回大尺度增益，彻底还原手机自动曝光在暗侧（如背向太阳或天色渐暗一侧）造成的过度提亮，并启用以下协同机制：
-
-    * **EXIF 曝光走势补足（`exifTrend`）**：当各张 EXIF 曝光量差超过 1 档（1.8 档以上满额生效）且非强光白天（最大 BV < 10.5，9.5 以下满额）时，对 EXIF 与实测增益的残差做大尺度平滑（`σ = 画布长边 / 16`），去均值后按 `0.7×` 补足走势（上限 `0.5` 档），还原被手机色调映射压缩的大尺度明暗梯度。
-
-    * **EXIF 差值缩放整体压暗**：两种模式的亮部基准平移均乘以 `clamp((ΔEV - 0.1) / 0.4, 0, 1)`，锁定曝光拍摄的一组照片系数为 0、保持与原片一致亮度。
-
-    * **亮部基准（`gaugeToHighlights`）**：取亮度 ≥ 0.45 像素增益对数的 98% 分位为 0，做到只压不提、不推爆原片未过曝天空。
-
-    * **自适应范围软肩部（`rangeShoulder`）**：依据画布局部最大增益 `R` 构建 C1 连续单调压缩曲线 `f(m) = knee + (m - knee) / (1 + a·(m - knee))`（`R ≤ 1` 时零压缩，`1 × R` 恰好映射至 1），三通道同比例缩放保色相，被压掉的亮度记回 HDR 亮度比。
-
-    * **高光保留与光源/反射面分离**：以最大通道亮度（保护红/蓝高饱和 LED）结合双形态学开运算背景估计（方窗半径 50 与横向半径 75 取大）及 8 邻域连通性扩散（区分天空/海面与楼宇/灯光），并利用 iPhone 增益图拟合背景「亮度 → HDR 余量」曲线区分自发光光源与被照亮的反射面；抬升量在画布上归一化统一避免重影。界面提供 **光源亮度（默认 80%）** 与 **反射面亮度（默认 75%）** 滑块（范围 40%–100%，步长 5%），并配合 **光源峰值还原（`peakBoost`）** 让最亮灯珠无损回归原片亮度。
-
-* **HDR 强度统一**：用同一稀疏平滑场方法统一各张照片的 HDR/SDR 增益比，消除手机在不同帧之间 HDR 提亮强弱不一导致的画面明暗跳变。
-
-### 6. 接缝寻优与羽化（`Seams.swift`）
-
-* 先按「离图像有效边界最远」初定像素归属，再在相邻图像重叠走廊内通过**动态规划**搜索最小代价接缝路径：
-
-  * 每行允许横向跨越多像素，可自然绕过树梢等突出物体。
-
-  * 代价函数融合细节差异与 `16 / 64` 像素尺度的区域平均差，避开海浪、行人等移动目标与成块视差，减少鬼影。
-
-* 融合前对每张图的接缝掩膜做两遍盒式模糊羽化（半径约 `10 px` 并随输出比例缩放，渐变带约 `20 px`），避免细密水波纹理在最细金字塔层出现硬切接缝。
-
-### 7. GPU 多频段融合与去色带（`Render.swift` / `GPU.swift` / `Deband.swift`）
-
-* **Metal GPU 加速**：逐像素投影反算、视差位移、双三次重采样、曝光增益、接缝归属与**最多 11 层拉普拉斯金字塔多频段融合**均在 Metal 计算着色器上完成，同步融合 SDR 三通道与单通道 log2 HDR/SDR 亮度比；源图与累加缓冲使用 CPU/GPU 共享内存免拷贝。无可用 GPU 时自动回退至算法完全一致的 CPU 实现。
-
-* **可选平坦区去色带（`Deband.swift`，默认关闭）**：
-
-  * 按 `4×4` 块统计像素级 `3×3` 高通均值区分平坦天空（≤ 0.3 级）与真实纹理（≥ 0.45 级），仅用平坦块在低分辨率做三遍盒式归一化模糊（等效全分辨率 `σ ≈ 48 px`），确保建筑边缘不渗入天空。
-
-  * 插值回全分辨率后，仅在 `3×3` 邻域块全平坦（腐蚀）、周围平坦块占比 ≥ 0.3 且与均值相差 ≤ 2 级时替换（≥ 3.5 级完全不动），消除色阶断层的同时保持礁石、云层与建筑纹理起伏不受影响。
-
-  * 当位深设为「自动」且开启去色带时，HEIC 自动切换为 **10 位**导出，防止 8 位 HEVC 编码压缩掉抖动导致平滑天空再次出现色带。
-
-### 8. 边界求解与 HDR 导出（`CropSolver.swift` / `ImageIO.swift` / `Result.swift`）
-
-#### 不透明边界求解与旋转映射
-
-* 将输出画布离散为网格（未旋转最多 `2400` 格长边；旋转时 `900` 格以保证拖动手柄实时响应，并对格子四角与中心做精确有效判定）。
-
-* 基于**直方图栈法**求取评分（`宽³·高`）最优的纯不透明矩形：支持无固定边（枚举极大矩形）、固定单边（`O(n)`）、固定单角、固定对边，拖出可行域时沿「起点 → 目标」粗扫再二分定位最远可行边界，最后执行像素级修边确保零透明像素。
-
-* 旋转输出像素反算至原画布：`p = R(-θ)(p' - c₁) + c₀`，要求双线性四邻点全部有效；角度为 `0°` 时导出结果与未旋转逐位一致。
-
-#### 自研 Adaptive HDR 增益图与编码细节
-
-* **自研增益图（`makeISOGainMap`）**：直接使用合成时的 `hdrOffset = 1/64` 与融合后的 HDR/SDR 比值计算增益图，按 `0.01%–99.99%` 分位定标范围并在量化前加入三角抖动，`AlternateHeadroom` 取 HDR 峰值（99.99% 分位）的 `log2`。相比 CoreImage 默认 `1e-5` 偏移方案，避免暗部增益范围被异常撑大导致天空在 HDR 下出现明显色阶台阶，同时省去额外 CoreImage 计算开销。
-
-* **HEIC**：输出 SDR 主图 + 半分辨率 Adaptive HDR 增益图；主图由 ImageIO 按不超过 `2048 px` 的最少等大分块编码，规避 HEVC 单帧尺寸上限。位深设为「自动」时预读原片：全 8 位输出 8 位，含高位深、未知或开启去色带时输出 10 位。
-
-* **JPEG**：主图与增益图各自独立码流，8 位加抖动（不支持透明）。
-
-* **元数据**：继承中心照片的 EXIF / GPS / TIFF / IPTC 信息，更新输出尺寸与方向，并写入合成图标记（`CompositeImage = 2`）。
-
-#### 导出质量与体积对照
-
-界面质量滑块统一按 JPEG 标定（默认 80%），HEIC 通过 6 组拼接结果的端到端多尺度 SSIM 实测换算表（`OutputFormat.encoderQuality`）自动映射到同等画质（体积均含 HDR 增益图，同等画质下 HEIC 约比 JPEG 小 20%–35%）：
-
-| 滑块（JPEG 质量） | 30% | 50% | 60% | 70% | 80% | 90% | 95% | 
-| ----- | ----- | ----- | ----- | ----- | ----- | ----- | ----- | 
-| **HEIC 编码器质量** | 0.18 | 0.39 | 0.45 | 0.51 | 0.54 | 0.56 | 0.57 | 
-| **HEIC / JPEG 体积比** | 76% | 80% | 79% | 74% | 72% | 65% | 67% | 
-
-## 内存控制与调试变量
-
-* **大块内存即时回收**：`Info.plist` 通过 `LSEnvironment` 配置 `MallocLargeCache=0`，防止系统分配器在全分辨率合成后将释放的数 GB 图像平面与金字塔缓存常驻进程内存（`build.sh` 会自动执行 `lsregister -f` 刷新该配置）。
-
-* **强制 CPU 路径校验**：设置环境变量 `PANO_NOGPU=1` 启动应用可跳过 Metal GPU 强制走 CPU 路径，用于逐像素核对两条路径的一致性。
-
-## 拍摄建议
-
-* 绕手机镜头光心原地水平转动，尽量避免大步平移。
-
-* 相邻照片保持 **30%–50%** 重叠区域。
-
-* 拍摄前锁定曝光与对焦（**AE/AF 锁**）可获得最自然的明暗过渡。
-
-## 用例调优与验证记录
-
-详见 [TUNING.md](TUNING.md)。
-
-## 项目结构
+## Project Structure
 
 ```
 PanoiseHDR/
-├── build.sh                  # 编译（支持 UNIVERSAL=1）、签名与 lsregister 登记脚本
-├── Info.plist                # 应用配置（macOS 15.0+、en/zh-Hans、MallocLargeCache=0、文件关联）
-├── README.md                 # 中文项目说明与算法文档
-├── README_EN.md              # 英文项目说明与算法文档
-├── TUNING.md                 # 用例调优与验证记录
+├── build.sh                  # Build (supports UNIVERSAL=1), sign & lsregister script
+├── Info.plist                # App config (macOS 15.0+, en/zh-Hans, MallocLargeCache=0)
+├── README.md                 # English documentation
+├── README_ZH.md              # Chinese documentation
+├── TUNING.md                 # Test-case tuning & validation log
 ├── Resources/
-│   ├── AppIcon.icns          # 应用图标
-│   └── AppIcon.png           # 图标预览图
+│   ├── AppIcon.icns          # App icon
+│   └── AppIcon.png           # Icon preview
 ├── Sources/
-│   ├── L10n.swift            # 本地化辅助
-│   ├── App.swift             # 应用入口、AppModel 状态管理、快捷键与导出流程
-│   ├── MainView.swift        # 主窗口、照片列表与左侧参数控制栏
-│   ├── PreviewView.swift     # 全景预览、缩放平移、裁剪框、锁边、旋转尺与地平线编辑
-│   ├── PreRenderView.swift   # 渲染前几何校正界面
-│   ├── PreRender.swift       # 渲染前低分辨率草图生成
-│   ├── ImageIO.swift         # SDR/HDR 解码、makeISOGainMap 增益图与 HEIC/JPEG 编码
-│   ├── Features.swift        # 柱面预投影角点与描述子提取
-│   ├── Registration.swift    # RANSAC 匹配、最大生成树初始化、光束法平差与 LK 精化
-│   ├── Flow.swift            # 重叠区稠密光流局部对齐、精细光流与可信度验证
-│   ├── Exposure.swift        # 稀疏网格曝光匹配、曝光复原、EXIF 趋势与高光保留
-│   ├── Seams.swift           # 动态规划接缝寻优与掩膜羽化
-│   ├── Render.swift          # 多频段拉普拉斯金字塔融合与 CPU 渲染路径
-│   ├── GPU.swift             # Metal 计算着色器（重采样、曝光增益与金字塔融合）
-│   ├── Deband.swift          # 平坦区域去色带算法
-│   ├── CropSolver.swift      # 直方图栈法最优矩形求解、锁边与旋转几何映射
-│   ├── Stitcher.swift        # 全景拼接总调度管线与参数定义
-│   ├── Result.swift          # 内存画布结果封装与裁剪导出数据生成
-│   └── Math.swift            # 向量、矩阵与投影数学工具
+│   ├── L10n.swift            # Localization helper
+│   ├── App.swift             # App entry, AppModel state, shortcuts & export flow
+│   ├── MainView.swift        # Main window, photo list & parameter sidebar
+│   ├── PreviewView.swift     # Panorama preview, zoom/pan, crop box, rotation & horizon tools
+│   ├── PreRenderView.swift   # Pre-render geometry adjustment UI
+│   ├── PreRender.swift       # Low-resolution pre-render draft generator
+│   ├── ImageIO.swift         # SDR/HDR decode, makeISOGainMap & HEIC/JPEG encoding
+│   ├── Features.swift        # Cylindrical pre-projection corners & descriptors
+│   ├── Registration.swift    # RANSAC matching, MST init, bundle adjustment & LK refinement
+│   ├── Flow.swift            # Dense overlap optical flow, seam refinement & verification
+│   ├── Exposure.swift        # Sparse-grid exposure matching, recovery, EXIF trend & highlights
+│   ├── Seams.swift           # Dynamic-programming seam optimization & mask feathering
+│   ├── Render.swift          # Multi-band Laplacian pyramid blending & CPU path
+│   ├── GPU.swift             # Metal compute shaders (resampling, exposure & pyramid blend)
+│   ├── Deband.swift          # Flat-area debanding algorithm
+│   ├── CropSolver.swift      # Histogram-stack optimal crop solver, locks & rotation mapping
+│   ├── Stitcher.swift        # End-to-end stitching pipeline & options
+│   ├── Result.swift          # In-memory canvas result & cropped export generator
+│   └── Math.swift            # Vector, matrix & projection math utilities
 └── Tools/
-    ├── MakeIcon.swift        # CoreGraphics 绘制生成 AppIcon.icns
-    ├── VerifyPreview.swift   # 预览与渲染一致性校验工具
-    └── verify-preview.sh     # 校验脚本
-
+    ├── MakeIcon.swift        # CoreGraphics generator for AppIcon.icns
+    ├── VerifyPreview.swift   # Preview vs. render consistency checker
+    └── verify-preview.sh     # Verification script
 ```
 
-## 开源协议
+## License
 
-本项目采用 [GNU General Public License v3.0](LICENSE) 开源协议。
+This project is licensed under the [GNU General Public License v3.0](LICENSE).
 
-## 支持与赞助
+## Support
 
-如果这个项目对你有帮助，欢迎通过 [Buy Me a Coffee](https://buymeacoffee.com/akira304moto) 请作者喝杯咖啡。
+If you find this project helpful, feel free to support development on [Buy Me a Coffee](https://buymeacoffee.com/akira304moto).

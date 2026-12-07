@@ -36,9 +36,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>1.0.1</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSEnvironment</key>
 	<dict>
 		<!-- 关闭 libmalloc 的大块缓存：否则释放的大块内存（图像平面、金字塔）一直留在进程里，

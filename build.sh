@@ -15,10 +15,15 @@ else
   swiftc "${FLAGS[@]}" -target "$(uname -m)-apple-macos15.0" Sources/*.swift -o "$APP/Contents/MacOS/PanoiseHDR"
 fi
 cp Info.plist "$APP/Contents/Info.plist"
-# 图标：Resources/AppIcon.icns 由 Tools/MakeIcon.swift 生成（swift Tools/MakeIcon.swift Resources/AppIcon.icns）
+# 图标：Resources/AppIcon.icns
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-xattr -cr "$APP"
-codesign --force --sign - "$APP"
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/panoisehdr-build.XXXXXX")"
+cp -R "$APP" "$STAGE_DIR/PanoiseHDR.app"
+xattr -cr "$STAGE_DIR/PanoiseHDR.app" 2>/dev/null || true
+codesign --force --deep --sign - "$STAGE_DIR/PanoiseHDR.app"
+rm -rf "$APP"
+ditto --noextattr --norsrc "$STAGE_DIR/PanoiseHDR.app" "$APP"
+rm -rf "$STAGE_DIR"
 # LSEnvironment（Info.plist）由 LaunchServices 缓存，重新登记才会生效
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" || true
 echo "✅ 已生成 $APP"
