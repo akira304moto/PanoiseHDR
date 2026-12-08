@@ -1,4 +1,4 @@
-# PanoiseHDR
+# <img src="Resources/readme_icon.png" width="36" align="absmiddle" alt="PanoiseHDR"> PanoiseHDR
 
 English | [中文](README_ZH.md)
 
