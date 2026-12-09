@@ -36,6 +36,10 @@ struct GPUResampleParams {
     var hasShift: Int32
     var shCanvasX0: Int32, shCanvasY0: Int32, shX0: Int32, shY0: Int32, shW: Int32, shH: Int32, shStep: Int32
     var gainGX: Int32, gainGY: Int32
+    var hasPre: Int32 = 0, preLutN: Int32 = 0
+    var preCx: Float = 0, preCy: Float = 0, preCa: Float = 0, preSa: Float = 0, preXo: Float = 0, preW1: Float = 0, preH1: Float = 0
+    var canvasLW: Int32 = 0, canvasLH: Int32 = 0
+    var canvasLS: Float = 0, canvasLX0: Float = 0, canvasLY0: Float = 0, peakK: Float = 0
 }
 
 final class GPUResampler {
@@ -44,12 +48,15 @@ final class GPUResampler {
     let device: MTLDevice
     let queue: MTLCommandQueue
     private let pipeline: MTLComputePipelineState
-    let pyrDownP: MTLComputePipelineState, pyrUpP: MTLComputePipelineState, accumP: MTLComputePipelineState
+    let pyrDownP: MTLComputePipelineState, pyrUpAccumP: MTLComputePipelineState
+    let dummyFloatBuf: MTLBuffer
 
     private init?() {
         // 测试用：PANO_NOGPU=1 强制走 CPU，用于逐像素核对两条路径
         if ProcessInfo.processInfo.environment["PANO_NOGPU"] != nil { return nil }
         guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }
+        var zero: Float = 0
+        guard let dummy = d.makeBuffer(bytes: &zero, length: 4, options: .storageModeShared) else { return nil }
         do {
             // 关闭快速数学：保持与 CPU 实现相同的运算顺序与精度
             let opt = MTLCompileOptions()
@@ -60,11 +67,11 @@ final class GPUResampler {
                 return try d.makeComputePipelineState(function: f)
             }
             pipeline = try pso("resample")
-            pyrDownP = try pso("pyrDownK"); pyrUpP = try pso("pyrUpK"); accumP = try pso("accumK")
+            pyrDownP = try pso("pyrDownK"); pyrUpAccumP = try pso("pyrUpAccumK")
         } catch {
             return nil
         }
-        device = d; queue = q
+        device = d; queue = q; dummyFloatBuf = dummy
     }
 
     /// 共享内存缓冲（CPU 直接读写其 contents）
@@ -72,35 +79,45 @@ final class GPUResampler {
         device.makeBuffer(length: max(n, 1) * MemoryLayout<Float>.stride, options: .storageModeShared)
     }
 
+    func buffer(bytes ptr: UnsafeRawPointer, length: Int) -> MTLBuffer? {
+        device.makeBuffer(bytes: ptr, length: max(length, 1), options: .storageModeShared)
+    }
+
     /// 对一个图块执行重采样，同步等待完成
     func run(params: GPUResampleParams, sample: GPUWarp, geom: GPUWarp, others: [GPUWarp],
              src: MTLBuffer, patch: MTLBuffer, valid: MTLBuffer, seam: MTLBuffer,
-             labels: UnsafePointer<UInt8>, labelCount: Int,
-             shift: DisplacementField?, gain: [Float]) -> Bool {
-        guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return false }
+             labelsBuf: MTLBuffer, shift: DisplacementField?, gain: [Float],
+             preLutBuf: MTLBuffer, canvasGainsBuf: MTLBuffer) -> Bool {
         var p = params, s = sample, g = geom
-        var oth = others.isEmpty ? [GPUWarp(WarpMap.dummy, index: -1)] : others
-        guard let lab = device.makeBuffer(bytes: labels, length: max(labelCount, 1), options: .storageModeShared) else { return false }
+        let oth = others.isEmpty ? [GPUWarp(WarpMap.dummy, index: -1)] : others
         var sh: [Float] = [0, 0]
         if let shift { sh = [Float](repeating: 0, count: 2 * shift.dx.count); for k in 0..<shift.dx.count { sh[2 * k] = shift.dx[k]; sh[2 * k + 1] = shift.dy[k] } }
         let gn = gain.isEmpty ? [Float](repeating: 0, count: 1) : gain
+        guard let ob = oth.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }),
+              let shb = device.makeBuffer(bytes: sh, length: sh.count * 4, options: .storageModeShared),
+              let gb = device.makeBuffer(bytes: gn, length: gn.count * 4, options: .storageModeShared),
+              let cb = queue.makeCommandBuffer(),
+              let enc = cb.makeComputeCommandEncoder() else { return false }
+        var ended = false
+        defer { if !ended { enc.endEncoding() } }
         enc.setComputePipelineState(pipeline)
         enc.setBytes(&p, length: MemoryLayout<GPUResampleParams>.stride, index: 0)
         enc.setBytes(&s, length: MemoryLayout<GPUWarp>.stride, index: 1)
         enc.setBytes(&g, length: MemoryLayout<GPUWarp>.stride, index: 2)
-        oth.withUnsafeMutableBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 3) }
+        enc.setBuffer(ob, offset: 0, index: 3)
         enc.setBuffer(src, offset: 0, index: 4)
         enc.setBuffer(patch, offset: 0, index: 5)
         enc.setBuffer(valid, offset: 0, index: 6)
         enc.setBuffer(seam, offset: 0, index: 7)
-        enc.setBuffer(lab, offset: 0, index: 8)
-        guard let shb = device.makeBuffer(bytes: sh, length: sh.count * 4, options: .storageModeShared),
-              let gb = device.makeBuffer(bytes: gn, length: gn.count * 4, options: .storageModeShared) else { enc.endEncoding(); return false }
+        enc.setBuffer(labelsBuf, offset: 0, index: 8)
         enc.setBuffer(shb, offset: 0, index: 9)
         enc.setBuffer(gb, offset: 0, index: 10)
+        enc.setBuffer(preLutBuf, offset: 0, index: 11)
+        enc.setBuffer(canvasGainsBuf, offset: 0, index: 12)
         let tg = MTLSize(width: 16, height: 16, depth: 1)
         enc.dispatchThreads(MTLSize(width: Int(p.rw), height: Int(p.rh), depth: 1), threadsPerThreadgroup: tg)
         enc.endEncoding()
+        ended = true
         cb.commit()
         cb.waitUntilCompleted()
         return cb.status == .completed
@@ -117,6 +134,10 @@ final class GPUResampler {
         int labelW, labelX0, labelY0;
         int hasShift; int shCanvasX0, shCanvasY0, shX0, shY0, shW, shH, shStep;
         int gainGX, gainGY;
+        int hasPre, preLutN;
+        float preCx, preCy, preCa, preSa, preXo, preW1, preH1;
+        int canvasLW, canvasLH;
+        float canvasLS, canvasLX0, canvasLY0, peakK;
     };
 
     static float3 inverseProj(int proj, float u, float v) {
@@ -158,20 +179,22 @@ final class GPUResampler {
     kernel void resample(constant Params &P [[buffer(0)]],
                          constant Warp &sm [[buffer(1)]],
                          constant Warp &gi [[buffer(2)]],
-                         constant Warp *others [[buffer(3)]],
+                         device const Warp *others [[buffer(3)]],
                          device const float *S [[buffer(4)]],
                          device float *patch [[buffer(5)]],
                          device float *valid [[buffer(6)]],
                          device float *seam [[buffer(7)]],
-                         device const uchar *labels [[buffer(8)]],
+                         device const ushort *labels [[buffer(8)]],
                          device const float *shift [[buffer(9)]],
                          device const float *gain [[buffer(10)]],
+                         device const float *preLut [[buffer(11)]],
+                         device const float *canvasGains [[buffer(12)]],
                          uint2 gid [[thread_position_in_grid]]) {
         int x = int(gid.x), y = int(gid.y);
         if (x >= P.rw || y >= P.rh) return;
         int pl = P.rw * P.rh, o = y * P.rw + x;
         float X = float(P.ox + x), Y = float(P.oy + y);
-        float3 d = inverseProj(P.proj, X * P.invScale, Y * P.invScale);
+        float sx = X, sy = Y;
         // 视差的局部位移（双线性，网格外为 0）
         if (P.hasShift != 0) {
             float fx = (X - float(P.shCanvasX0)) / float(P.shStep) - float(P.shX0);
@@ -184,10 +207,22 @@ final class GPUResampler {
                     float2 a = mix(float2(shift[2 * i], shift[2 * i + 1]), float2(shift[2 * (i + 1)], shift[2 * (i + 1) + 1]), tx);
                     float2 b = mix(float2(shift[2 * (i + P.shW)], shift[2 * (i + P.shW) + 1]), float2(shift[2 * (i + P.shW + 1)], shift[2 * (i + P.shW + 1) + 1]), tx);
                     float2 dd = mix(a, b, ty);
-                    if (dd.x != 0 || dd.y != 0) d = inverseProj(P.proj, (X + dd.x) * P.invScale, (Y + dd.y) * P.invScale);
+                    sx += dd.x; sy += dd.y;
                 }
             }
         }
+        // 渲染前旋转与地平线校正（逆向映射）
+        if (P.hasPre != 0) {
+            float fx = clamp((sx - P.preXo) / P.preW1, 0.0f, 1.0f) * float(P.preLutN - 1);
+            int li = min(int(fx), P.preLutN - 2);
+            float lf = fx - float(li);
+            float curve = preLut[li] * (1.0f - lf) + preLut[li + 1] * lf;
+            float qy = sy - curve * P.preH1;
+            float dx = sx - P.preCx, dy = qy - P.preCy;
+            sx = P.preCx + P.preCa * dx + P.preSa * dy;
+            sy = P.preCy - P.preSa * dx + P.preCa * dy;
+        }
+        float3 d = inverseProj(P.proj, sx * P.invScale, sy * P.invScale);
         float2 p;
         if (!project(sm, d, p)) { valid[o] = 0; seam[o] = 0; return; }
         // 双三次采样（可分离），所有通道共用权重与偏移
@@ -213,7 +248,6 @@ final class GPUResampler {
             int x0 = min(int(u), P.gainGX - 2), y0 = min(int(v), P.gainGY - 2);
             float tx = u - float(x0), ty = v - float(y0);
             int npi = P.gainGX * P.gainGY;
-            // 线性域乘以增益，再过共用的软肩部曲线（按最大通道压缩，三通道同比例缩放；与 Stitcher 的 CPU 实现一致）
             float3 lin, lgs;
             for (int c = 0; c < 3; c++) {
                 int bi = c * npi + y0 * P.gainGX + x0;
@@ -221,21 +255,19 @@ final class GPUResampler {
                 lgs[c] = (a00 + (a10 - a00) * tx) * (1 - ty) + (a01 + (a11 - a01) * tx) * ty;
                 lin[c] = tfDec(max(patch[c * pl + o], 0.0));
             }
-            // 高光保留（与 CPU 的 applyGainShoulderRow 一致）：抬升量 = 本张保留网格 × 画布上最强压暗；k 按最强压暗那张原片里的亮度算。
-            // gain 布局：3 个增益平面 | 发光面量 PGX×PGY | 非发光面量 PGX×PGY | 峰值资格 PGX×PGY | lW, lH, ls, 低分辨率画布原点 x0, y0 | 最强压暗 lW×lH | 平均压暗 lW×lH | 最大增益 lW×lH | 峰值系数 1（hasGain == 3 时）
             float logR = 10.0;   // hasGain == 2：沿用固定肩部
             if (P.hasGain == 3) {
-                {
-                    device const float *meta = gain + 3 * npi + 3 * PGX * PGY;
-                    int lw = int(meta[0]), lh = int(meta[1]);
-                    float ls = meta[2];
-                    float lx = clamp((float(P.ox + x) - meta[3] + 0.5) * ls - 0.5, 0.0, float(lw - 1));
-                    float ly = clamp((float(P.oy + y) - meta[4] + 0.5) * ls - 0.5, 0.0, float(lh - 1));
-                    int gx0 = min(int(lx), lw - 2), gy0 = min(int(ly), lh - 2);
-                    float gtx = lx - float(gx0), gty = ly - float(gy0);
-                    device const float *gx4 = meta + 5 + 2 * lw * lh + gy0 * lw + gx0;
-                    logR = (gx4[0] * (1 - gtx) + gx4[1] * gtx) * (1 - gty) + (gx4[lw] * (1 - gtx) + gx4[lw + 1] * gtx) * gty;
-                }
+                int lw = P.canvasLW, lh = P.canvasLH;
+                int lpl = lw * lh;
+                float ls = P.canvasLS;
+                float lx = clamp((float(P.ox + x) - P.canvasLX0 + 0.5) * ls - 0.5, 0.0, float(lw - 1));
+                float ly = clamp((float(P.oy + y) - P.canvasLY0 + 0.5) * ls - 0.5, 0.0, float(lh - 1));
+                int gx0 = max(0, min(int(lx), max(0, lw - 2))), gy0 = max(0, min(int(ly), max(0, lh - 2)));
+                int gx1 = min(gx0 + 1, lw - 1), gy1 = min(gy0 + 1, lh - 1);
+                float gtx = lx - float(gx0), gty = ly - float(gy0);
+                device const float *gx4 = canvasGains + 2 * lpl;
+                logR = (gx4[gy0 * lw + gx0] * (1 - gtx) + gx4[gy0 * lw + gx1] * gtx) * (1 - gty) +
+                       (gx4[gy1 * lw + gx0] * (1 - gtx) + gx4[gy1 * lw + gx1] * gtx) * gty;
                 float pu = clamp(p.x / float(sw - 1), 0.0, 1.0) * float(PGX - 1);
                 float pv = clamp(p.y / float(sh - 1), 0.0, 1.0) * float(PGY - 1);
                 int px0 = min(int(pu), PGX - 2), py0 = min(int(pv), PGY - 2);
@@ -245,27 +277,21 @@ final class GPUResampler {
                 device const float *pn = pg + PGX * PGY;
                 float pnv = (pn[0] * (1 - ptx) + pn[1] * ptx) * (1 - pty) + (pn[PGX] * (1 - ptx) + pn[PGX + 1] * ptx) * pty;
                 if (pe + pnv > 0) {
-                    device const float *meta = gain + 3 * npi + 3 * PGX * PGY;
-                    int lw = int(meta[0]), lh = int(meta[1]);
-                    float ls = meta[2];
-                    float lx = clamp((float(P.ox + x) - meta[3] + 0.5) * ls - 0.5, 0.0, float(lw - 1));
-                    float ly = clamp((float(P.oy + y) - meta[4] + 0.5) * ls - 0.5, 0.0, float(lh - 1));
-                    int gx0 = min(int(lx), lw - 2), gy0 = min(int(ly), lh - 2);
-                    float gtx = lx - float(gx0), gty = ly - float(gy0);
-                    device const float *gc = meta + 5 + gy0 * lw + gx0;
-                    float gm = (gc[0] * (1 - gtx) + gc[1] * gtx) * (1 - gty) + (gc[lw] * (1 - gtx) + gc[lw + 1] * gtx) * gty;
+                    device const float *gc = canvasGains;
+                    float gm = (gc[gy0 * lw + gx0] * (1 - gtx) + gc[gy0 * lw + gx1] * gtx) * (1 - gty) +
+                               (gc[gy1 * lw + gx0] * (1 - gtx) + gc[gy1 * lw + gx1] * gtx) * gty;
                     float3 yl = lin * exp(lgs);
                     float t = clamp(1.0 - log2(max(max(yl.x, max(yl.y, yl.z)) * exp(-gm), 1e-6)) / log2(CLIP_LO), 0.0, 1.0);
-                    device const float *ga4 = gc + lw * lh;
-                    float ga = (ga4[0] * (1 - gtx) + ga4[1] * gtx) * (1 - gty) + (ga4[lw] * (1 - gtx) + ga4[lw + 1] * gtx) * gty;
+                    device const float *ga4 = canvasGains + lpl;
+                    float ga = (ga4[gy0 * lw + gx0] * (1 - gtx) + ga4[gy0 * lw + gx1] * gtx) * (1 - gty) +
+                               (ga4[gy1 * lw + gx0] * (1 - gtx) + ga4[gy1 * lw + gx1] * gtx) * gty;
                     float kr = t * t * (3.0 - 2.0 * t);
                     device const float *pq = pg + 2 * PGX * PGY;
                     float pqv = (pq[0] * (1 - ptx) + pq[1] * ptx) * (1 - pty) + (pq[PGX] * (1 - ptx) + pq[PGX + 1] * ptx) * pty;
                     float y0 = max(yl.x, max(yl.y, yl.z)) * exp(-gm);
                     float pu2 = clamp((y0 - PEAK_LO) / (PEAK_HI - PEAK_LO), 0.0, 1.0);
                     float lift = pe * max(0.0, -gm) + pnv * kr * max(0.0, -ga);
-                    float peakK = meta[5 + 3 * lw * lh];   // 1/光源比例 − 1
-                    lgs += lift * (1.0 + pqv * pu2 * pu2 * (3.0 - 2.0 * pu2) * peakK);
+                    lgs += lift * (1.0 + pqv * pu2 * pu2 * (3.0 - 2.0 * pu2) * P.peakK);
                 }
             }
             lin *= exp(lgs);
@@ -273,7 +299,7 @@ final class GPUResampler {
             if (P.hasGain >= 2 && m > KNEE) {
                 float s;
                 if (P.hasGain == 3) {
-                    float R = exp(max(logR, 0.0));
+                    float R = exp(clamp(logR, 0.0f, 4.0f));
                     float a = (R - 1.0) / ((1.0 - KNEE) * max(R - KNEE, 1e-3));
                     s = (KNEE + (m - KNEE) / (1.0 + a * (m - KNEE))) / m;
                 } else {
@@ -289,7 +315,7 @@ final class GPUResampler {
         if (P.sameGeom == 0 && !project(gi, d, pg)) { seam[o] = 0; return; }
         int lab = int(labels[((P.labelY0 + y) >> 1) * P.labelW + ((P.labelX0 + x) >> 1)]);
         if (lab == P.self_) { seam[o] = 1; return; }
-        if (lab != 255) {
+        if (lab != 65535) {
             for (int k = 0; k < P.nOthers; k++) {
                 if (others[k].index == lab) { float2 q; if (project(others[k], d, q)) { seam[o] = 0; return; } break; }
             }
@@ -329,39 +355,41 @@ extension GPUResampler {
         dst[c * P.dstPlane + y * P.w2 + x] = (hv[0] + hv[4] + 4 * (hv[1] + hv[3]) + 6 * hv[2]) * (1.0 / 16);
     }
 
-    // 上采样 (⌈w/2⌉×⌈h/2⌉) -> (w×h)；w2/h2 为源尺寸
+    // 上采样 (ws×hs) -> (pw×ph) 并融合累加：acc += (G - up(U))·M（最后一层为 G·M），wsum += M
     static float upH(device const float *row, int X, int ws) {
         if ((X & 1) == 0) { int j = X / 2; return (row[max(j - 1, 0)] + 6 * row[j] + row[min(j + 1, ws - 1)]) * 0.125; }
         int j = (X - 1) / 2; return (row[j] + row[min(j + 1, ws - 1)]) * 0.5;
     }
-    kernel void pyrUpK(constant PyrP &P [[buffer(0)]], device const float *src [[buffer(1)]], device float *dst [[buffer(2)]],
-                       uint3 gid [[thread_position_in_grid]]) {
-        int X = int(gid.x), Y = int(gid.y), c = int(gid.z);
-        if (X >= P.w || Y >= P.h) return;
-        device const float *S = src + c * P.srcPlane;
-        int ws = P.w2, hs = P.h2;
-        float v;
-        if ((Y & 1) == 0) {
-            int i = Y / 2;
-            v = (upH(S + max(i - 1, 0) * ws, X, ws) + 6 * upH(S + i * ws, X, ws) + upH(S + min(i + 1, hs - 1) * ws, X, ws)) * 0.125;
-        } else {
-            int i = (Y - 1) / 2;
-            v = (upH(S + i * ws, X, ws) + upH(S + min(i + 1, hs - 1) * ws, X, ws)) * 0.5;
-        }
-        dst[c * P.dstPlane + Y * P.w + X] = v;
-    }
-
-    // acc += (G − U)·M（最后一层为 G·M），wsum += M
-    struct AccP { int pw, ph, ox, oy, LW, LP, gPlane, c, last; };
-    kernel void accumK(constant AccP &P [[buffer(0)]], device const float *G [[buffer(1)]], device const float *U [[buffer(2)]],
-                       device const float *M [[buffer(3)]], device float *A [[buffer(4)]], device float *WS [[buffer(5)]],
-                       uint2 gid [[thread_position_in_grid]]) {
-        int x = int(gid.x), y = int(gid.y);
+    struct PyrAccP { int pw, ph, ws, hs, ox, oy, LW, LP, gPlane, uPlane, last; };
+    kernel void pyrUpAccumK(constant PyrAccP &P [[buffer(0)]],
+                            device const float *G [[buffer(1)]],
+                            device const float *U [[buffer(2)]],
+                            device const float *M [[buffer(3)]],
+                            device float *A [[buffer(4)]],
+                            device float *WS [[buffer(5)]],
+                            uint3 gid [[thread_position_in_grid]]) {
+        int x = int(gid.x), y = int(gid.y), c = int(gid.z);
         if (x >= P.pw || y >= P.ph) return;
         int src = y * P.pw + x, dst = (P.oy + y) * P.LW + P.ox + x;
-        float g = G[P.c * P.gPlane + src], m = M[src];
-        A[P.c * P.LP + dst] += P.last != 0 ? g * m : (g - U[src]) * m;
-        if (P.c == 0) WS[dst] += m;
+        float g = G[c * P.gPlane + src], m = M[src];
+        float val;
+        if (P.last != 0) {
+            val = g;
+        } else {
+            device const float *S = U + c * P.uPlane;
+            int ws = P.ws, hs = P.hs;
+            float u;
+            if ((y & 1) == 0) {
+                int i = y / 2;
+                u = (upH(S + max(i - 1, 0) * ws, x, ws) + 6 * upH(S + i * ws, x, ws) + upH(S + min(i + 1, hs - 1) * ws, x, ws)) * 0.125;
+            } else {
+                int i = (y - 1) / 2;
+                u = (upH(S + i * ws, x, ws) + upH(S + min(i + 1, hs - 1) * ws, x, ws)) * 0.5;
+            }
+            val = g - u;
+        }
+        A[c * P.LP + dst] += val * m;
+        if (c == 0) WS[dst] += m;
     }
     """
 }

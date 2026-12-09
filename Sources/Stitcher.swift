@@ -18,7 +18,7 @@ struct StitchOptions {
 }
 
 /// 累计「等用户操作」的时间（确认弱连接、渲染前拼接校正）：耗时统计与日志时间戳都要扣掉它
-final class WaitClock {
+final class WaitClock: @unchecked Sendable {
     private let lock = NSLock()
     private var total: TimeInterval = 0
     var seconds: TimeInterval { lock.lock(); defer { lock.unlock() }; return total }
@@ -122,7 +122,7 @@ final class Stitcher {
 
         // 低分辨率 HDR/SDR 亮度比：各张 iPhone 照片的增益图强弱不一，用于在重叠处统一 HDR 强度
         var lowRatio: [Float] = []
-        if hasGainMap(url), let hdrImg = try? loadCIImage(url, hdr: true) {
+        if meta.hasGainMap, let hdrImg = try? loadCIImage(url, hdr: true) {
             var rgba: [Float] = []
             var ratio = [Float](repeating: 0, count: lw * lh)
             var ok = true
@@ -205,7 +205,7 @@ final class Stitcher {
         }
         var frames = try loaded.map { try $0!.get() }
         loaded = []
-        let hasHDR = frames.contains { hasGainMap($0.url) }
+        let hasHDR = frames.contains { $0.meta.hasGainMap }
         log(hasHDR ? L10n.t("检测到 HDR 增益图，将保留 HDR", "HDR gain map detected; HDR will be preserved") : L10n.t("未检测到 HDR 增益图，按 SDR 输出", "No HDR gain map detected; outputting SDR"))
 
 
@@ -539,13 +539,14 @@ final class Stitcher {
             lowLock.lock(); lowVals[i] = v; lowUV[i] = uv; lowRatioVals[i] = rv; lowLock.unlock()
         }
         if opt.exposureCompensation {
+            try checkCancel()
             log(L10n.t("曝光分析（求解增益）", "Exposure analysis (solving gains)"), 0.27)
             var fields = solveGainFields(vals: lowVals, uv: lowUV, plane: lpl, count: cams.count)
             // 各张统一到同一曝光、不再退回原片的明暗走势：手机自动曝光把暗处提亮的部分要完整去掉（见 README「曝光匹配」）；
             // 以亮部为基准（接近削顶的亮部增益不超过 1），超过 1 的部分由共用的软肩部曲线压回（见 Exposure.swift）
             // 整体压暗的幅度跟原片曝光参数（EXIF：快门 × ISO / 光圈²）的差异挂钩：手机自动曝光把各张调得忽亮忽暗时才需要整体压回；
             // 曝光本来就锁定的一组（各张曝光量相同）不压暗，免得比原片更暗。读不到 EXIF 时按自动曝光处理
-            let stops = frames.map { exifExposureStops($0.url) }
+            let stops = frames.map { $0.meta.exposureStops }
             var strength: Float = 1
             var spread = -1.0
             if stops.allSatisfy({ $0 != nil }), let lo = stops.compactMap({ $0 }).min(), let hi = stops.compactMap({ $0 }).max() {
@@ -556,7 +557,7 @@ final class Stitcher {
             if opt.exposureRecovery {
                 // 按 EXIF 补足曝光走势（见 Exposure.swift exifTrend）。系数 0.7 由第 13 组（自动曝光）对第 14 组（同一场景锁定曝光）标定。
                 // 明亮的白天（各张 BV 最大值 ≥ 10.5）不做：手机在强光下的色调映射本来就压缩了这部分，补足后画面整体发灰（第 3 组）。
-                let bvs = frames.compactMap { exifBrightness($0.url) }
+                let bvs = frames.compactMap { $0.meta.brightness }
                 let day: Float = bvs.count == frames.count ? Float(min(max(10.5 - (bvs.max() ?? 0), 0), 1)) : 0
                 // 各张 EXIF 曝光量差 1 档以下不补（第 7 组 0.9 档：补了左侧天空偏暗），1.8 档以上补满（第 12、13 组）
                 let sp = Float(min(max((spread - 1.0) / 0.8, 0), 1))
@@ -615,10 +616,16 @@ final class Stitcher {
                 let sg = Float(max(lW, lH)) / 64
                 let bg = gaussianBlur(gC, w: lW, h: lH, sigma: sg), bw = gaussianBlur(cov, w: lW, h: lH, sigma: sg)
                 let ba = gaussianBlur(gA, w: lW, h: lH, sigma: sg)
-                // 最大增益先做局部取大（半径约 σ）再平滑，避免平滑把局部的高增益摊薄、肩部压缩不够而过曝
+                // 最大增益先做局部取大（半径约 σ）再平滑，避免平滑把局部的高增益摊薄、肩部压缩不够而过曝；平滑前用覆盖掩码裁剪，避免边界外推爆炸
                 let rx = max(1, Int(sg.rounded()))
-                let bx = gaussianBlur(rankFilter(gX, w: lW, h: lH, rx: rx, ry: rx, isMin: false), w: lW, h: lH, sigma: sg)
-                for t in 0..<lpl { gC[t] = bw[t] > 1e-4 ? bg[t] / bw[t] : 0; gA[t] = bw[t] > 1e-4 ? ba[t] / bw[t] : 0; gX[t] = bw[t] > 1e-4 ? bx[t] / bw[t] : 0 }
+                var dx = rankFilter(gX, w: lW, h: lH, rx: rx, ry: rx, isMin: false)
+                for t in 0..<lpl { dx[t] *= cov[t] }
+                let bx = gaussianBlur(dx, w: lW, h: lH, sigma: sg)
+                for t in 0..<lpl {
+                    gC[t] = bw[t] > 1e-4 ? bg[t] / bw[t] : 0
+                    gA[t] = bw[t] > 1e-4 ? ba[t] / bw[t] : 0
+                    gX[t] = bw[t] > 1e-4 ? min(max(bx[t] / bw[t], 0), 4.0) : 0
+                }
                 let pm = frames.map { $0.protectGrid.reduce(0, +) / Float($0.protectGrid.count) }
                 log(String(format: L10n.t("  高光保留：各张平均 %.2f", "  Highlight preservation: mean %.2f"), pm.reduce(0, +) / Float(max(pm.count, 1))))
             }
@@ -651,9 +658,8 @@ final class Stitcher {
         log(L10n.t("局部对齐（视差）", "Local alignment (parallax)"), 0.34)
         let framesFlow = frames
         let flowStep = max(1, Int((Double(frames.map(\.k).max() ?? 1) * opt.scale).rounded()))
-        let baseShift: ((Double, Double) -> (Float, Float))? = preX.map { p in { X, Y in let q = p.inverse(X, Y); return (Float(q.x - X), Float(q.y - Y)) } }
-        var fields = computeDisplacementFields(maps: maps, boxes: boxes, canvas: canvas, step: flowStep, base: baseShift,
-                                              progress: { f in self.log("", 0.34 + 0.18 * f) }) { i, X, Y in
+        var fields = computeDisplacementFields(maps: maps, boxes: boxes, canvas: canvas, step: flowStep,
+                                               progress: { f in self.log("", 0.34 + 0.18 * f) }) { i, X, Y in
             let f = framesFlow[i]
             guard let p = maps[i].map(X, Y) else { return nil }
             let px = Float((p.x + 0.5) / Double(f.k) - 0.5), py = Float((p.y + 0.5) / Double(f.k) - 0.5)
@@ -670,7 +676,7 @@ final class Stitcher {
             return tfEncode(lumaR * rgb.x + lumaG * rgb.y + lumaB * rgb.z)
         }
         if ProcessInfo.processInfo.environment["PANO_NOFLOW"] != nil { fields = fields.map { _ in nil } }   // 测试用：关闭局部对齐
-        let maxShift = preX != nil ? 0 : (fields.compactMap { f in f.map { zip($0.dx, $0.dy).map { simd_length(SIMD2($0, $1)) }.max() ?? 0 } }.max() ?? 0)
+        let maxShift = fields.compactMap { f in f.map { zip($0.dx, $0.dy).map { simd_length(SIMD2($0, $1)) }.max() ?? 0 } }.max() ?? 0
         log(String(format: L10n.t("  最大局部位移 %.1f px", "  Max local shift %.1f px"), maxShift))
         for i in 0..<frames.count { frames[i].lowRGB = [] }
 
@@ -681,12 +687,14 @@ final class Stitcher {
                               grays: frames.map(\.gray), fields: frames.map(\.gainField), shifts: fields, pre: preX,
                               progress: { f in self.log("", 0.52 + 0.07 * f) })
         // 接缝窄带内的精细对齐：消除接缝处细长结构（护栏、电线）的错台，然后按新的位移重算接缝
+        try checkCancel()
         log(L10n.t("接缝处精细对齐", "Refining alignment near seams"), 0.59)
         if ProcessInfo.processInfo.environment["PANO_NOREFINE"] == nil && ProcessInfo.processInfo.environment["PANO_NOFLOW"] == nil {
         refineFieldsAtSeams(maps: maps, canvas: canvas, proj: proj, scale: s, grays: frames.map(\.gray),
-                            gains: frames.map(\.gainField), fields: &fields, seams: seams, step: flowStep,
+                            gains: frames.map(\.gainField), fields: &fields, seams: seams, step: flowStep, pre: preX,
                             progress: { f in self.log("", 0.59 + 0.07 * f) })
         }
+        try checkCancel()
         log(L10n.t("重新计算接缝", "Recomputing seams"), 0.66)
         seams = findSeams(maps: maps, boxes: boxes, canvas: canvas, proj: proj, scale: s,
                           grays: frames.map(\.gray), fields: frames.map(\.gainField), shifts: fields, pre: preX,
@@ -782,6 +790,24 @@ final class Stitcher {
         // 接缝羽化半径：金字塔最细的几层里接缝掩膜几乎是硬切，水波这类细密、两次拍摄间还在变化的纹理会在接缝处断开；
         // 先把掩膜模糊一圈，让细节也在约 2×半径的宽度内渐变
         let featherR = ProcessInfo.processInfo.environment["PANO_NOFEATHER"] != nil ? 0 : max(3, Int((10 * opt.scale).rounded()))
+        // 静态 GPU 缓冲只在循环外上传一次，避免每帧重复拷贝接缝表与画布增益表
+        var labelsBuf: MTLBuffer? = nil
+        var preLutBuf: MTLBuffer? = nil
+        var canvasGainsBuf: MTLBuffer? = nil
+        if let gpu {
+            labelsBuf = seams.labels.withUnsafeBytes { gpu.buffer(bytes: $0.baseAddress!, length: $0.count) }
+            if let preX {
+                preLutBuf = preX.lutFloat.withUnsafeBytes { gpu.buffer(bytes: $0.baseAddress!, length: $0.count) }
+            } else {
+                preLutBuf = gpu.dummyFloatBuf
+            }
+            if !gC.isEmpty {
+                let cg = gC + gA + gX
+                canvasGainsBuf = cg.withUnsafeBytes { gpu.buffer(bytes: $0.baseAddress!, length: $0.count) }
+            } else {
+                canvasGainsBuf = gpu.dummyFloatBuf
+            }
+        }
         prefetch(0)
         for i in 0..<frames.count {
             log(L10n.t("融合 \(i + 1)/\(frames.count)", "Blending \(i + 1)/\(frames.count)"), 0.73 + 0.16 * Double(i) / Double(frames.count))
@@ -806,20 +832,18 @@ final class Stitcher {
             let sameGeom = src.w == f.w && src.h == f.h
             let others = overlaps[i].map { maps[$0] }
             let otherIdx = overlaps[i]
-            var otherPos = [Int](repeating: -1, count: 256)   // 图像编号 -> others 中的下标
+            var otherPos = [Int](repeating: -1, count: frames.count)   // 图像编号 -> others 中的下标
             for (k, j) in otherIdx.enumerated() { otherPos[j] = k }
             let SL = seams.labels, sw2 = seams.w
             let rw = r.w, rh = r.h, pl = rw * rh
             let field = f.gainField
             let sw = src.w, sh = src.h, spl = src.plane
-            // 列方向的投影坐标与三角函数只算一次
-            let us = (0..<rw).map { Double(canvas.x0 + r.x0 + $0) / s }
-            let sus = us.map { sin($0) }, cus = us.map { cos($0) }
             let S = src.buf.ptr, P = patchBuf!.ptr, V = validBuf!.ptr, MS = seamBuf!.ptr
             // GPU：逐像素算法与下面的 CPU 实现相同
             var done = false
-            if let gpu, let sb = src.buf.mtl, let pb = patchBuf!.mtl, let vb = validBuf!.mtl, let mb = seamBuf!.mtl {
-                let params = GPUResampleParams(
+            if let gpu, let labelsBuf, let preLutBuf, let canvasGainsBuf,
+               let sb = src.buf.mtl, let pb = patchBuf!.mtl, let vb = validBuf!.mtl, let mb = seamBuf!.mtl {
+                var params = GPUResampleParams(
                     ox: Int32(canvas.x0 + r.x0), oy: Int32(canvas.y0 + r.y0), rw: Int32(rw), rh: Int32(rh),
                     invScale: Float(1 / s), proj: proj == .cylindrical ? 1 : proj == .spherical ? 2 : 0,
                     nc: Int32(nc), spl: Int32(spl), sameGeom: sameGeom ? 1 : 0, self_: Int32(i),
@@ -829,15 +853,28 @@ final class Stitcher {
                     shCanvasX0: Int32(shift?.canvasX0 ?? 0), shCanvasY0: Int32(shift?.canvasY0 ?? 0),
                     shX0: Int32(shift?.x0 ?? 0), shY0: Int32(shift?.y0 ?? 0), shW: Int32(shift?.w ?? 0), shH: Int32(shift?.h ?? 0),
                     shStep: Int32(shift?.step ?? 1), gainGX: Int32(gainGridX), gainGY: Int32(gainGridY))
-                done = SL.withUnsafeBufferPointer { lp in
-                    gpu.run(params: params, sample: GPUWarp(sm, index: i), geom: GPUWarp(gi, index: i),
-                            others: zip(others, otherIdx).map { GPUWarp($0.0, index: $0.1) },
-                            src: sb, patch: pb, valid: vb, seam: mb, labels: lp.baseAddress!, labelCount: lp.count,
-                            shift: shift, gain: field.isEmpty ? [] : field + (gC.isEmpty ? [] : f.protectGrid + [Float(lW), Float(lH), Float(ls), Float(bounds.x0), Float(bounds.y0)] + gC + gA + gX + [1 / opt.lightStrength - 1]))
+                if let preX {
+                    params.hasPre = 1
+                    params.preLutN = Int32(PreXform.lutN)
+                    params.preCx = Float(preX.c.x); params.preCy = Float(preX.c.y)
+                    params.preCa = Float(preX.ca); params.preSa = Float(preX.sa)
+                    params.preXo = Float(preX.xo); params.preW1 = Float(preX.w1); params.preH1 = Float(preX.h1)
                 }
+                if !gC.isEmpty {
+                    params.canvasLW = Int32(lW); params.canvasLH = Int32(lH)
+                    params.canvasLS = Float(ls); params.canvasLX0 = Float(bounds.x0); params.canvasLY0 = Float(bounds.y0)
+                    params.peakK = 1 / opt.lightStrength - 1
+                }
+                let gainSmall = field.isEmpty ? [] : (gC.isEmpty ? field : field + f.protectGrid)
+                done = gpu.run(params: params, sample: GPUWarp(sm, index: i), geom: GPUWarp(gi, index: i),
+                               others: zip(others, otherIdx).map { GPUWarp($0.0, index: $0.1) },
+                               src: sb, patch: pb, valid: vb, seam: mb, labelsBuf: labelsBuf,
+                               shift: shift, gain: gainSmall, preLutBuf: preLutBuf, canvasGainsBuf: canvasGainsBuf)
                 if done { gpuUsed = true }
             }
             if !done {
+                let us = (0..<rw).map { Double(canvas.x0 + r.x0 + $0) / s }
+                let sus = us.map { sin($0) }, cus = us.map { cos($0) }
                 parallelFor(rh) { y in
                     let Yc = Double(canvas.y0 + r.y0 + y)
                     let v = Yc / s, sv = sin(v), cv = cos(v)
@@ -849,13 +886,23 @@ final class Stitcher {
                     let prot = f.protectGrid
                     for x in 0..<rw {
                         let o = row + x
-                        var d = proj.inverse(u: us[x], su: sus[x], cu: cus[x], v: v, sv: sv, cv: cv)
-                        // 视差的局部位移（只在与相邻图重叠处非零）
-                        if let sf = shift {
-                            let (ddx, ddy) = sf.at(Double(canvas.x0 + r.x0 + x), Yc)
-                            if ddx != 0 || ddy != 0 {
-                                d = proj.inverse((Double(canvas.x0 + r.x0 + x) + Double(ddx)) / s, (Yc + Double(ddy)) / s)
+                        var d: Vec3
+                        if preX == nil {
+                            d = proj.inverse(u: us[x], su: sus[x], cu: cus[x], v: v, sv: sv, cv: cv)
+                            if let sf = shift {
+                                let (ddx, ddy) = sf.at(Double(canvas.x0 + r.x0 + x), Yc)
+                                if ddx != 0 || ddy != 0 {
+                                    d = proj.inverse((Double(canvas.x0 + r.x0 + x) + Double(ddx)) / s, (Yc + Double(ddy)) / s)
+                                }
                             }
+                        } else {
+                            var sx = Double(canvas.x0 + r.x0 + x), sy = Yc
+                            if let sf = shift {
+                                let (ddx, ddy) = sf.at(sx, sy)
+                                sx += Double(ddx); sy += Double(ddy)
+                            }
+                            let q = preX!.inverse(sx, sy)
+                            d = proj.inverse(q.x / s, q.y / s)
                         }
                         guard let p = sm.project(d) else { V[o] = 0; MS[o] = 0; continue }
                         // 双三次采样（可分离），所有通道共用权重与偏移
@@ -894,7 +941,7 @@ final class Stitcher {
                         guard let pg = sameGeom ? p : gi.project(d) else { MS[o] = 0; continue }
                         let lab = Int(SL[((r.y0 + y) >> 1) * sw2 + ((r.x0 + x) >> 1)])
                         if lab == i { MS[o] = 1; continue }
-                        if lab != 255, otherPos[lab] >= 0, others[otherPos[lab]].project(d) != nil { MS[o] = 0; continue }
+                        if lab != Int(SeamLabels.empty), lab < otherPos.count, otherPos[lab] >= 0, others[otherPos[lab]].project(d) != nil { MS[o] = 0; continue }
                         let wi = gi.weight(pg)
                         var mine = true
                         for (k, om) in others.enumerated() {
@@ -937,7 +984,7 @@ final class Stitcher {
         log(L10n.t("整理结果", "Preparing result"), 0.94)
         var mask = [UInt8](repeating: 0, count: opl)
         var sdr = [[UInt16]](repeating: [UInt16](repeating: 0, count: opl), count: 3)
-        var hdrLin = hasHDR ? [[Float]](repeating: [Float](repeating: 0, count: opl), count: 3) : []
+        var hdrPlanes = hasHDR ? [[UInt16]](repeating: [UInt16](repeating: 0, count: opl), count: 3) : []
         mask.withUnsafeMutableBufferPointer { mp in
             let M = mp.baseAddress!
             parallelFor(outH) { y in
@@ -950,14 +997,20 @@ final class Stitcher {
                         for x in 0..<outW { D[y * outW + x] = UInt16(min(max(R[c * cpl + y * W + x], 0), 1) * 65535 + 0.5) }
                     }
                     if hasHDR {
-                        hdrLin[c].withUnsafeMutableBufferPointer { hp in
-                            let L = hp.baseAddress!
+                        hdrPlanes[c].withUnsafeMutableBufferPointer { hp in
+                            let H16 = hp.baseAddress!
                             parallelFor(outH) { y in
+                                var rowF = [Float](repeating: 0, count: outW)
+                                let base = y * outW
                                 for x in 0..<outW {
-                                    let i = y * outW + x
-                                    let sl = tfDecode(Float(D[i]) / 65535)
+                                    let sl = tfDecode(Float(D[base + x]) / 65535)
                                     let ratio = exp2f(max(R[3 * cpl + y * W + x], 0))
-                                    L[i] = max((sl + hdrEps) * ratio - hdrEps, sl)
+                                    rowF[x] = min(max((sl + hdrEps) * ratio - hdrEps, sl), 65504)
+                                }
+                                rowF.withUnsafeMutableBufferPointer { rp in
+                                    var srcV = vImage_Buffer(data: rp.baseAddress!, height: 1, width: vImagePixelCount(outW), rowBytes: outW * 4)
+                                    var dstV = vImage_Buffer(data: H16 + base, height: 1, width: vImagePixelCount(outW), rowBytes: outW * 2)
+                                    vImageConvert_PlanarFtoPlanar16F(&srcV, &dstV, 0)
                                 }
                             }
                         }
@@ -966,8 +1019,8 @@ final class Stitcher {
             }
         }
         blended = nil   // 释放
-        let hdr: [[UInt16]]? = hasHDR ? hdrLin.map { floatToHalf($0) } : nil
-        hdrLin = []
+        let hdr: [[UInt16]]? = hasHDR ? hdrPlanes : nil
+        hdrPlanes = []
 
         // 元数据取最靠近全景中心的那张
         var refIdx = 0, bestDist = Double.infinity

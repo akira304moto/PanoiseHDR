@@ -32,8 +32,14 @@ final class StitchResult: @unchecked Sendable {
     let previewSDRBuf: [UInt16]
     let previewHDRBuf: [Float]
     /// 手动地平线校正的每列竖直位移（画布像素，正 = 内容下移）；nil = 没有校正。预览、裁剪求解与导出都用它
-    private(set) var shift: [Float]?
-    private(set) var shiftVersion = 0
+    private let shiftLock = NSLock()
+    private var _shift: [Float]?
+    private var _shiftVersion = 0
+    var shift: [Float]? { shiftLock.lock(); defer { shiftLock.unlock() }; return _shift }
+    var shiftVersion: Int { shiftLock.lock(); defer { shiftLock.unlock() }; return _shiftVersion }
+    private func shiftSnapshot() -> ([Float]?, Int) {
+        shiftLock.lock(); defer { shiftLock.unlock() }; return (_shift, _shiftVersion)
+    }
     /// 拉地平线曲线时用的低分辨率预览（SDR，预乘 alpha）：宽度不小于 targetW（屏幕上预览实际占的像素），整数倍下采样；拖动时只平移这张小图，点「确定」后才用完整预览与导出几何
     private var lowCache: (k: Int, img: (buf: [UInt16], w: Int, h: Int))?
     func lowPreview(targetW: Int) -> (buf: [UInt16], w: Int, h: Int) {
@@ -81,10 +87,11 @@ final class StitchResult: @unchecked Sendable {
     /// 不透明边界内的最优裁剪。pins 为被拖动而固定的边（其余边自动取最优）；start 为拖动开始时的裁剪。
     /// 固定的边放不下时返回 nil（调用方保持原裁剪或放开限制）。
     func optimalCrop(angle: Double, pins: CropPins = CropPins(), start: IRect? = nil, minSize: Int = 32) -> IRect? {
-        if angle == 0 && pins.isEmpty && shift == nil { return autoCrop }
+        let (sh, ver) = shiftSnapshot()
+        if angle == 0 && pins.isEmpty && sh == nil { return autoCrop }
         let fr = frameSize(angle: angle)
         return solver.bestCrop(angle: angle, pins: pins, start: start ?? IRect(x0: 0, y0: 0, x1: fr.w, y1: fr.h), minSize: minSize,
-                               shift: shift, shiftVersion: shiftVersion)
+                               shift: sh, shiftVersion: ver)
     }
 
     init(width: Int, height: Int, sdr: [[UInt16]], hdr: [[UInt16]]?, mask: [UInt8], properties: [String: Any], sourceURL: URL) {
@@ -222,7 +229,10 @@ final class StitchResult: @unchecked Sendable {
         let base: CGImage?
         if tenBit && format == .heic {
             // 像素缓冲直接交给 CGImage 持有（释放时 free），不再额外拷贝
-            let buf = malloc(w * h * 8)!.bindMemory(to: UInt16.self, capacity: w * h * 4)
+            guard let raw = malloc(w * h * 8) else {
+                throw StitchError.message(L10n.t("内存不足，无法分配导出缓冲", "Out of memory allocating export buffer"))
+            }
+            let buf = raw.bindMemory(to: UInt16.self, capacity: w * h * 4)
             parallelFor(h) { y in
                 for x in 0..<w {
                     let o = (y * w + x) * 4
@@ -242,7 +252,10 @@ final class StitchResult: @unchecked Sendable {
             }
             base = makeImageOwned(buf, w: w, h: h, colorSpace: displayP3, alpha: transparent, half: false)
         } else {
-            let buf = malloc(w * h * 4)!.bindMemory(to: UInt8.self, capacity: w * h * 4)
+            guard let raw = malloc(w * h * 4) else {
+                throw StitchError.message(L10n.t("内存不足，无法分配导出缓冲", "Out of memory allocating export buffer"))
+            }
+            let buf = raw.bindMemory(to: UInt8.self, capacity: w * h * 4)
             parallelFor(h) { y in
                 for x in 0..<w {
                     let o = (y * w + x) * 4
@@ -492,8 +505,11 @@ extension StitchResult {
 
     /// 设置手动地平线校正（nil 或全零 = 取消）。裁剪求解器与导出随之使用新的几何
     func setCurve(_ c: HorizonCurve?) {
-        if let c, !c.isIdentity { shift = c.columnShifts(width: width, height: height) } else { shift = nil }
-        shiftVersion += 1
+        let next = (c != nil && !c!.isIdentity) ? c!.columnShifts(width: width, height: height) : nil
+        shiftLock.lock()
+        _shift = next
+        _shiftVersion += 1
+        shiftLock.unlock()
     }
 
     /// 按曲线把预览逐列竖直平移后重新生成（预览分辨率；双线性，移出的部分透明）

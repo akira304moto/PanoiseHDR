@@ -73,6 +73,7 @@ func parallelFor(_ n: Int, _ body: (Int) -> Void) {
 // MARK: - 可分离高斯模糊
 
 func gaussianBlur(_ src: [Float], w: Int, h: Int, sigma: Float) -> [Float] {
+    guard w > 0, h > 0, sigma > 0 else { return src }
     let r = max(1, Int(ceil(sigma * 3)))
     var k = [Float](repeating: 0, count: 2 * r + 1)
     var s: Float = 0
@@ -80,26 +81,60 @@ func gaussianBlur(_ src: [Float], w: Int, h: Int, sigma: Float) -> [Float] {
     for i in 0..<k.count { k[i] /= s }
     var tmp = [Float](repeating: 0, count: w * h)
     var out = [Float](repeating: 0, count: w * h)
-    src.withUnsafeBufferPointer { sp in
-        tmp.withUnsafeMutableBufferPointer { tp in
-            let s = sp.baseAddress!, t = tp.baseAddress!
-            parallelFor(h) { y in
-                for x in 0..<w {
-                    var acc: Float = 0
-                    for i in -r...r { acc += k[i + r] * s[y * w + min(max(x + i, 0), w - 1)] }
-                    t[y * w + x] = acc
+    k.withUnsafeBufferPointer { kp in
+        let K = kp.baseAddress!
+        src.withUnsafeBufferPointer { sp in
+            tmp.withUnsafeMutableBufferPointer { tp in
+                let s = sp.baseAddress!, t = tp.baseAddress!
+                parallelFor(h) { y in
+                    let sr = s + y * w, tr = t + y * w
+                    if w > 2 * r {
+                        let interior = vDSP_Length(w - 2 * r)
+                        for idx in 0..<(2 * r + 1) {
+                            var wt = K[idx]
+                            let offset = idx - r
+                            vDSP_vsma(sr + r + offset, 1, &wt, tr + r, 1, tr + r, 1, interior)
+                        }
+                        for x in 0..<r {
+                            var acc: Float = 0
+                            for i in -r...r { acc += K[i + r] * sr[min(max(x + i, 0), w - 1)] }
+                            tr[x] = acc
+                        }
+                        for x in (w - r)..<w {
+                            var acc: Float = 0
+                            for i in -r...r { acc += K[i + r] * sr[min(max(x + i, 0), w - 1)] }
+                            tr[x] = acc
+                        }
+                    } else {
+                        for x in 0..<w {
+                            var acc: Float = 0
+                            for i in -r...r { acc += K[i + r] * sr[min(max(x + i, 0), w - 1)] }
+                            tr[x] = acc
+                        }
+                    }
                 }
             }
         }
-    }
-    tmp.withUnsafeBufferPointer { tp in
-        out.withUnsafeMutableBufferPointer { op in
-            let t = tp.baseAddress!, o = op.baseAddress!
-            parallelFor(h) { y in
-                for x in 0..<w {
-                    var acc: Float = 0
-                    for i in -r...r { acc += k[i + r] * t[min(max(y + i, 0), h - 1) * w + x] }
-                    o[y * w + x] = acc
+        tmp.withUnsafeBufferPointer { tp in
+            out.withUnsafeMutableBufferPointer { op in
+                let t = tp.baseAddress!, o = op.baseAddress!
+                let colTile = 256
+                let rowTile = 16
+                let colGroups = (w + colTile - 1) / colTile
+                let rowGroups = (h + rowTile - 1) / rowTile
+                parallelFor(rowGroups * colGroups) { job in
+                    let rg = job / colGroups, cg = job % colGroups
+                    let y0 = rg * rowTile, y1 = min(h, y0 + rowTile)
+                    let x0 = cg * colTile, n = min(w, x0 + colTile) - x0
+                    let vlen = vDSP_Length(n)
+                    for y in y0..<y1 {
+                        let dst = o + y * w + x0
+                        for idx in 0..<(2 * r + 1) {
+                            var wt = K[idx]
+                            let yy = min(max(y + idx - r, 0), h - 1)
+                            vDSP_vsma(t + yy * w + x0, 1, &wt, dst, 1, dst, 1, vlen)
+                        }
+                    }
                 }
             }
         }
@@ -285,7 +320,7 @@ func applyGainShoulderRow(_ P: UnsafeMutablePointer<Float>, plane: Int, _ g: Uns
         if useShoulder && m > shoulderKnee {
             let s = (protect != nil ? rangeShoulder(m, logR: protect![4 * n + i]) : shoulder(m)) / m
             lin[i] *= s; lin[n + i] *= s; lin[2 * n + i] *= s
-            if let ratio { ratio[i] -= log2f(s) }
+            if let ratio { ratio[i] = max(0, ratio[i] - log2f(s)) }
         }
     }
     vvpowsf(out, &e2, lin, &cnt)

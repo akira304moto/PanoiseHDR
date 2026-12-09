@@ -16,7 +16,7 @@ struct PanoiseHDRApp: App {
                 .environmentObject(model)
                 .frame(minWidth: 1420, minHeight: 640)   // 低于此宽度时预览底栏放不下
         }
-        .defaultSize(width: 1180, height: 760)
+        .defaultSize(width: 1420, height: 760)
         .windowStyle(.hiddenTitleBar)   // 顶栏自绘，不用系统标题栏 / 工具栏
         // 拖到 Dock 图标的文件只交给 AppDelegate 处理；否则 SwiftUI 会为每个文件把窗口重新“打开”一次，窗口反复抖动
         .handlesExternalEvents(matching: [])
@@ -83,9 +83,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // 拖到 Dock 图标或「打开方式」
     func application(_ application: NSApplication, open urls: [URL]) {
         Task { @MainActor in
-            AppModel.shared.add(urls)
+            let m = AppModel.shared
+            if m.phase != .running { m.add(urls) }
             // 场景不处理外部事件，带着文件启动时 SwiftUI 不会自动建主窗口，需要自己打开
-            if !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) { AppModel.shared.requestMainWindow() }
+            if !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) { m.requestMainWindow() }
         }
     }
 }
@@ -497,32 +498,8 @@ final class AppModel: ObservableObject {
         clearUndo()
         warpToken += 1; warpedSDR = nil; warpedHDR = nil; editSDR = nil
     }
-    private var angleTimer: Timer?
     func cancelAngleAnimation() {
         finishFrameTransition()
-        angleTimer?.invalidate(); angleTimer = nil
-    }
-
-    /// 带动画回到 0°：按缓出曲线逐帧转动画布（期间与拖手柄一样，裁剪框不动），结束时才按当前模式重新求裁剪
-    func animateAngleToZero() {
-        guard result != nil, angle != 0 else { return }
-        cancelAngleAnimation()
-        let start = angle, t0 = CACurrentMediaTime(), duration = 0.3
-        angleDragBase = nil
-        angleDragging = true
-        angleTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] t in
-            MainActor.assumeIsolated {
-                guard let self else { t.invalidate(); return }
-                let p = min((CACurrentMediaTime() - t0) / duration, 1)
-                let e = 1 - pow(1 - p, 3)
-                self.setAngle(start * (1 - e))
-                if p >= 1 {
-                    t.invalidate(); self.angleTimer = nil
-                    self.angleDragging = false
-                    self.setAngle(0, ending: true)
-                }
-            }
-        }
     }
 
     private var angleCropStale = false                // 拖手柄期间裁剪框没动，松手时需要补一次求解
@@ -572,9 +549,9 @@ final class AppModel: ObservableObject {
         for u in urls {
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir), isDir.boolValue {
-                let items = (try? FileManager.default.contentsOfDirectory(at: u, includingPropertiesForKeys: nil)) ?? []
-                found += items.filter { supportedExtensions.contains($0.pathExtension.lowercased()) }
-            } else if supportedExtensions.contains(u.pathExtension.lowercased()) {
+                let items = (try? FileManager.default.contentsOfDirectory(at: u, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+                found += items.filter { !$0.lastPathComponent.hasPrefix(".") && supportedExtensions.contains($0.pathExtension.lowercased()) }
+            } else if !u.lastPathComponent.hasPrefix(".") && supportedExtensions.contains(u.pathExtension.lowercased()) {
                 found.append(u)
             }
         }
@@ -582,7 +559,7 @@ final class AppModel: ObservableObject {
         for u in found where !existing.contains(u.standardizedFileURL) {
             let meta = readMeta(u)
             files.append(InputFile(url: u, thumb: Self.thumbnail(u), date: meta.date,
-                                   hdr: hasGainMap(u), bitDepth: meta.bitDepth))
+                                   hdr: meta.hasGainMap, bitDepth: meta.bitDepth))
         }
         files.sort {
             if let a = $0.date, let b = $1.date, a != b { return a < b }
@@ -591,15 +568,16 @@ final class AppModel: ObservableObject {
         detail = .photos
     }
 
-    func remove(_ f: InputFile) { files.removeAll { $0.id == f.id } }
+    func remove(_ f: InputFile) { files.removeAll { $0.id == f.id }; lastPre = nil }
 
     func clear() {
         cancelExport()
         endPre()
+        lastPre = nil
         files = []; result = nil; log = []; phase = .idle; progress = 0; stage = ""
         lastExport = nil; detail = .photos
         angle = 0; straighten = false; resetHorizon()
-        sharedCIContext.clearCaches(); exportCIContext.clearCaches()
+        sharedCIContext.clearCaches()
     }
 
     private static func thumbnail(_ url: URL) -> NSImage? {
@@ -645,7 +623,10 @@ final class AppModel: ObservableObject {
         let flag = CancelFlag()
         runFlag = flag
         let waits = WaitClock()   // 与 Stitcher 共用：等用户确认 / 校正的时间不计入耗时
-        Task.detached(priority: .userInitiated) {
+        let previousTask = runTask
+        runTask = Task.detached(priority: .userInitiated) {
+            _ = await previousTask?.result
+            if flag.isSet { return }
             let stitcher = Stitcher(urls: urls, options: opt, waitClock: waits) { msg, p in
                 DispatchQueue.main.async {
                     let m = AppModel.shared
@@ -1017,6 +998,7 @@ final class AppModel: ObservableObject {
     }
     private var exportFlag: CancelFlag?
     private var runFlag: CancelFlag?
+    private var runTask: Task<Void, Never>?
 
     func export() {
         guard let r = result, !exporting else { return }
@@ -1035,15 +1017,12 @@ final class AppModel: ObservableObject {
         let flag = CancelFlag()
         exportFlag = flag
         let c = crop, ang = angle, ten = tenBit, q = quality, f = format
-        // 先写到同目录的临时文件，完成后再换到目标位置：中途停止不会留下残缺文件，也不会覆盖原有文件
-        let tmp = url.deletingLastPathComponent().appendingPathComponent("\(url.lastPathComponent).\(UUID().uuidString.prefix(8)).partial")
+        // writePanorama 会在 .itemReplacementDirectory 完成编码、确认非隐藏后原子替换到 url
         Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             do {
-                try r.export(crop: c, angle: ang, to: tmp, format: f, tenBit: ten, quality: q, isCancelled: { flag.isSet })
-                // 编码器的最后一步无法中断；若这期间已停止，结果直接丢弃
-                if flag.isSet { try? fm.removeItem(at: tmp); return }
-                if fm.fileExists(atPath: url.path) { _ = try fm.replaceItemAt(url, withItemAt: tmp) } else { try fm.moveItem(at: tmp, to: url) }
+                try r.export(crop: c, angle: ang, to: url, format: f, tenBit: ten, quality: q, isCancelled: { flag.isSet })
+                if flag.isSet { return }
                 let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
                 await MainActor.run {
                     let m = AppModel.shared
@@ -1051,7 +1030,6 @@ final class AppModel: ObservableObject {
                     m.exporting = false; m.lastExport = url; m.lastExportSize = size; m.exportFlag = nil
                 }
             } catch {
-                try? fm.removeItem(at: tmp)
                 if flag.isSet { return }
                 await MainActor.run {
                     let m = AppModel.shared

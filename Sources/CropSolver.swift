@@ -166,7 +166,7 @@ final class OpaqueGrid {
         return OpaqueGrid(w: gw, h: gh, q: q, ok: ok)
     }
 
-    /// 旋转后：取格子四角与中心共五个点精确判断；漏网的细小缺口由 CropSolver 的像素级修边兜底
+    /// 旋转后：取格子四角、四边中点与中心共九个点精确判断；漏网的细小缺口由 CropSolver 的像素级修边兜底
     static func rotated(_ rot: CanvasRotation, maxCells: Int) -> OpaqueGrid {
         let q = max(1, Int(ceil(Double(max(rot.frameW, rot.frameH)) / Double(maxCells))))
         let gw = max(1, rot.frameW / q), gh = max(1, rot.frameH / q)
@@ -177,8 +177,8 @@ final class OpaqueGrid {
                 let y0 = cy * q, y1 = y0 + q - 1, ym = y0 + (q - 1) / 2
                 for cx in 0..<gw {
                     let x0 = cx * q, x1 = x0 + q - 1, xm = x0 + (q - 1) / 2
-                    B[cy * gw + cx] = rot.valid(x0, y0) && rot.valid(x1, y0) && rot.valid(x0, y1)
-                        && rot.valid(x1, y1) && rot.valid(xm, ym)
+                    B[cy * gw + cx] = rot.valid(x0, y0) && rot.valid(x1, y0) && rot.valid(x0, y1) && rot.valid(x1, y1)
+                        && rot.valid(xm, y0) && rot.valid(xm, y1) && rot.valid(x0, ym) && rot.valid(x1, ym) && rot.valid(xm, ym)
                 }
             }
         }
@@ -496,20 +496,29 @@ final class CropSolver {
         return finish(at(0))
     }
 
-    /// 像素级修边：先把碰到透明像素的边向内收，再把没固定的边向外扩到不能再扩为止。
-    /// 每步只检查新增的那一行 / 列，已在矩形内的部分由前一步保证。
+    /// 像素级修边：先优先收未固定的边（防止无辜的固定边被先缩掉），仍有透明再退回收缩固定边；最后把未固定边外扩
     private func refine(_ r: IRect, rot: CanvasRotation, q: Int, pinned: CropPins, minSize: Int) -> IRect {
         var c = IRect(x0: max(r.x0, 0), y0: max(r.y0, 0), x1: min(r.x1, rot.frameW), y1: min(r.y1, rot.frameH))
         let cap = q + 2
-        var n = 0
-        while n < cap && c.h > minSize && !rot.rowValid(c.y0, c.x0, c.x1) { c.y0 += 1; n += 1 }
-        n = 0
-        while n < cap && c.h > minSize && !rot.rowValid(c.y1 - 1, c.x0, c.x1) { c.y1 -= 1; n += 1 }
-        n = 0
-        while n < cap && c.w > minSize && !rot.colValid(c.x0, c.y0, c.y1) { c.x0 += 1; n += 1 }
-        n = 0
-        while n < cap && c.w > minSize && !rot.colValid(c.x1 - 1, c.y0, c.y1) { c.x1 -= 1; n += 1 }
+        func shrinkEdges(allowPinned: Bool) {
+            var n = 0
+            if allowPinned || pinned.top == nil {
+                n = 0; while n < cap && c.h > minSize && !rot.rowValid(c.y0, c.x0, c.x1) { c.y0 += 1; n += 1 }
+            }
+            if allowPinned || pinned.bottom == nil {
+                n = 0; while n < cap && c.h > minSize && !rot.rowValid(c.y1 - 1, c.x0, c.x1) { c.y1 -= 1; n += 1 }
+            }
+            if allowPinned || pinned.left == nil {
+                n = 0; while n < cap && c.w > minSize && !rot.colValid(c.x0, c.y0, c.y1) { c.x0 += 1; n += 1 }
+            }
+            if allowPinned || pinned.right == nil {
+                n = 0; while n < cap && c.w > minSize && !rot.colValid(c.x1 - 1, c.y0, c.y1) { c.x1 -= 1; n += 1 }
+            }
+        }
+        shrinkEdges(allowPinned: false)
+        shrinkEdges(allowPinned: true)
 
+        var n = 0
         if pinned.top == nil {
             n = 0
             while n < cap && c.y0 > 0 && rot.rowValid(c.y0 - 1, c.x0, c.x1) { c.y0 -= 1; n += 1 }

@@ -47,37 +47,108 @@ private let nodesPerImage = gainGridX * gainGridY
 func solveGainFields(vals: [[Float]], uv: [[Float]], plane: Int, count n: Int, singleChannel: Bool = false) -> [[Float]] {
     let N = n * nodesPerImage
     var result = [[Float]](repeating: [Float](repeating: 0, count: 3 * nodesPerImage), count: n)
-    // 收集重叠样本（像素, i, j）
-    var samples: [(Int32, Int16, Int16)] = []
+    // 收集重叠样本：按图像对 (i, j) 分桶，保证同对像素沿扫描线连续，8×8 局部块绝大多数样本命中同一单元
+    var pairBuckets = [[Int32]](repeating: [], count: n * n)
+    var totalSamples = 0
+    var here: [Int] = []
+    here.reserveCapacity(n)
     for t in 0..<plane {
-        var here: [Int] = []
+        here.removeAll(keepingCapacity: true)
         for i in 0..<n where vals[i][t] >= 0 { here.append(i) }
         if here.count < 2 { continue }
-        for a in 0..<here.count { for b in (a + 1)..<here.count { samples.append((Int32(t), Int16(here[a]), Int16(here[b]))) } }
+        for a in 0..<here.count {
+            let ia = here[a]
+            for b in (a + 1)..<here.count {
+                pairBuckets[ia * n + here[b]].append(Int32(t))
+                totalSamples += 1
+            }
+        }
     }
-    if samples.isEmpty { return result }
+    if totalSamples == 0 { return result }
     let lock = NSLock()
     parallelFor(singleChannel ? 1 : 3) { c in
         // 预先算好每个样本的观测值与 8 个节点的插值权重
         var obsD: [Double] = [], obsIdx: [Int32] = [], obsW: [Double] = []
-        obsD.reserveCapacity(samples.count); obsIdx.reserveCapacity(8 * samples.count); obsW.reserveCapacity(8 * samples.count)
-        for (t32, i16, j16) in samples {
-            let t = Int(t32), i = Int(i16), j = Int(j16)
-            let vi = vals[i][c * plane + t], vj = vals[j][c * plane + t]
-            // 跳过过暗（噪声）和接近剪切的像素
-            guard vi > 0.004, vj > 0.004, vi < 0.9, vj < 0.9 else { continue }
-            obsD.append(Double(min(max(logf(vj) - logf(vi), -0.8), 0.8)))
-            for (img, sign) in [(i, 1.0), (j, -1.0)] {
-                let (x0, y0, tx, ty) = bilinearNodes(uv[img][2 * t], uv[img][2 * t + 1])
-                let base = Int32(img * nodesPerImage + y0 * gainGridX + x0)
-                obsIdx.append(base); obsIdx.append(base + 1)
-                obsIdx.append(base + Int32(gainGridX)); obsIdx.append(base + Int32(gainGridX) + 1)
-                obsW.append(sign * Double((1 - tx) * (1 - ty))); obsW.append(sign * Double(tx * (1 - ty)))
-                obsW.append(sign * Double((1 - tx) * ty)); obsW.append(sign * Double(tx * ty))
+        obsD.reserveCapacity(totalSamples); obsIdx.reserveCapacity(8 * totalSamples); obsW.reserveCapacity(8 * totalSamples)
+        @inline(__always) func appendNodes(_ img: Int, _ sign: Double, _ t: Int) {
+            let (x0, y0, tx, ty) = bilinearNodes(uv[img][2 * t], uv[img][2 * t + 1])
+            let base = Int32(img * nodesPerImage + y0 * gainGridX + x0)
+            obsIdx.append(base); obsIdx.append(base + 1)
+            obsIdx.append(base + Int32(gainGridX)); obsIdx.append(base + Int32(gainGridX) + 1)
+            obsW.append(sign * Double((1 - tx) * (1 - ty))); obsW.append(sign * Double(tx * (1 - ty)))
+            obsW.append(sign * Double((1 - tx) * ty)); obsW.append(sign * Double(tx * ty))
+        }
+        for i in 0..<n {
+            let viPlane = vals[i]
+            for j in (i + 1)..<n {
+                let bucket = pairBuckets[i * n + j]
+                if bucket.isEmpty { continue }
+                let vjPlane = vals[j]
+                for t32 in bucket {
+                    let t = Int(t32)
+                    let vi = viPlane[c * plane + t], vj = vjPlane[c * plane + t]
+                    // 跳过过暗（噪声）和接近剪切的像素
+                    guard vi > 0.004, vj > 0.004, vi < 0.9, vj < 0.9 else { continue }
+                    obsD.append(Double(min(max(logf(vj) - logf(vi), -0.8), 0.8)))
+                    appendNodes(i, 1.0, t)
+                    appendNodes(j, -1.0, t)
+                }
             }
         }
         let nObs = obsD.count
         if nObs < 20 { return }
+
+        // 构建一次稀疏 CSR 结构（跳过稠密 N×N 矩阵）
+        var adj = [[Int32]](repeating: [], count: N)
+        for img in 0..<n {
+            for y in 0..<gainGridY {
+                for xx in 0..<gainGridX {
+                    let a = img * nodesPerImage + y * gainGridX + xx
+                    adj[a].reserveCapacity(48)
+                    adj[a].append(Int32(a))
+                    if xx > 0 { adj[a].append(Int32(a - 1)) }
+                    if xx + 1 < gainGridX { adj[a].append(Int32(a + 1)) }
+                    if y > 0 { adj[a].append(Int32(a - gainGridX)) }
+                    if y + 1 < gainGridY { adj[a].append(Int32(a + gainGridX)) }
+                }
+            }
+        }
+        var p0: Int32 = -1, p1: Int32 = -1, p2: Int32 = -1, p3: Int32 = -1
+        var p4: Int32 = -1, p5: Int32 = -1, p6: Int32 = -1, p7: Int32 = -1
+        obsIdx.withUnsafeBufferPointer { Ib in
+            let IX = Ib.baseAddress!
+            for s in 0..<nObs {
+                let ix = IX + 8 * s
+                if ix[0] != p0 || ix[1] != p1 || ix[2] != p2 || ix[3] != p3 ||
+                   ix[4] != p4 || ix[5] != p5 || ix[6] != p6 || ix[7] != p7 {
+                    p0 = ix[0]; p1 = ix[1]; p2 = ix[2]; p3 = ix[3]
+                    p4 = ix[4]; p5 = ix[5]; p6 = ix[6]; p7 = ix[7]
+                    for a in 0..<8 {
+                        let r = Int(ix[a])
+                        for b in 0..<8 {
+                            let col = ix[b]
+                            if !adj[r].contains(col) { adj[r].append(col) }
+                        }
+                    }
+                }
+            }
+        }
+        var rowPtr = [Int](repeating: 0, count: N + 1)
+        var colIdx: [Int32] = []
+        var diagPos = [Int](repeating: 0, count: N)
+        colIdx.reserveCapacity(N * 48)
+        for i in 0..<N {
+            var list = adj[i]
+            list.sort()
+            var last: Int32 = -1
+            for j in list where j != last {
+                if j == Int32(i) { diagPos[i] = colIdx.count }
+                colIdx.append(j)
+                last = j
+            }
+            rowPtr[i + 1] = colIdx.count
+        }
+        adj = []
 
         // 迭代重加权（Cauchy 核）：真实的曝光、暗角、白平衡差异是平滑的，能被增益场解释，残差很小；
         // 近景视差（同一位置一张是树、一张是海）、移动物体造成的差异解释不了，残差大，权重被压低。
@@ -85,19 +156,35 @@ func solveGainFields(vals: [[Float]], uv: [[Float]], plane: Int, count n: Int, s
         var weight = [Double](repeating: 1, count: nObs)
         let sigma = 0.06
         var x = [Double](repeating: 0, count: N)
+        var spVal = [Double](repeating: 0, count: colIdx.count)
+        var rhs = [Double](repeating: 0, count: N)
+        let stop = 1e-14
+
         for irls in 0..<4 {
-            var A = [Double](repeating: 0, count: N * N)
-            var rhs = [Double](repeating: 0, count: N)
+            spVal.withUnsafeMutableBufferPointer { $0.initialize(repeating: 0) }
+            rhs.withUnsafeMutableBufferPointer { $0.initialize(repeating: 0) }
             var used = 0.0
-            // 相邻像素多半落在同一对网格单元里、涉及同样的 8 个节点：先累加到 8×8 小块，节点变化时再一次写进大矩阵。
-            // 直接逐样本写 N×N 矩阵几乎每次都缓存未命中；热循环用裸指针，避免数组边界检查
-            A.withUnsafeMutableBufferPointer { Ab in
+            // 相邻像素多半落在同一对网格单元里、涉及同样的 8 个节点：先累加到 8×8 小块，节点变化时再写进 CSR。
+            spVal.withUnsafeMutableBufferPointer { Sp in
             rhs.withUnsafeMutableBufferPointer { Rb in
             obsIdx.withUnsafeBufferPointer { Ib in
             obsW.withUnsafeBufferPointer { Wb in
             obsD.withUnsafeBufferPointer { Db in
             weight.withUnsafeBufferPointer { Gb in
-                let AM = Ab.baseAddress!, RH = Rb.baseAddress!, IX = Ib.baseAddress!, WT = Wb.baseAddress!, OD = Db.baseAddress!, WS = Gb.baseAddress!
+            rowPtr.withUnsafeBufferPointer { Rpb in
+            colIdx.withUnsafeBufferPointer { Cib in
+                let SP = Sp.baseAddress!, RH = Rb.baseAddress!, IX = Ib.baseAddress!, WT = Wb.baseAddress!, OD = Db.baseAddress!, WS = Gb.baseAddress!
+                let RP = Rpb.baseAddress!, CI = Cib.baseAddress!
+                @inline(__always) func findCol(_ r: Int, _ c: Int32) -> Int {
+                    var lo = RP[r], hi = RP[r + 1] - 1
+                    while lo <= hi {
+                        let mid = (lo + hi) >> 1
+                        let v = CI[mid]
+                        if v == c { return mid }
+                        if v < c { lo = mid + 1 } else { hi = mid - 1 }
+                    }
+                    return diagPos[r]
+                }
                 let blk = UnsafeMutablePointer<Double>.allocate(capacity: 64 + 8 + 8)
                 defer { blk.deallocate() }
                 blk.initialize(repeating: 0, count: 80)
@@ -107,9 +194,9 @@ func solveGainFields(vals: [[Float]], uv: [[Float]], plane: Int, count n: Int, s
                 @inline(__always) func flush() {
                     guard ci[0] >= 0 else { return }
                     for a in 0..<8 {
-                        let row = AM + Int(ci[a]) * N
-                        RH[Int(ci[a])] += br[a]; br[a] = 0
-                        for b in 0..<8 { row[Int(ci[b])] += blk[a * 8 + b]; blk[a * 8 + b] = 0 }
+                        let r = Int(ci[a])
+                        RH[r] += br[a]; br[a] = 0
+                        for b in 0..<8 { SP[findCol(r, ci[b])] += blk[a * 8 + b]; blk[a * 8 + b] = 0 }
                     }
                 }
                 for s in 0..<nObs {
@@ -131,33 +218,42 @@ func solveGainFields(vals: [[Float]], uv: [[Float]], plane: Int, count n: Int, s
                     used += ws
                 }
                 flush()
-            } } } } } }
+            } } } } } } } }
             let perNode = used / Double(N)
             let lambda = 0.3 * perNode, mu = 0.002 * perNode + 1e-6
-            for img in 0..<n {
-                for y in 0..<gainGridY {
-                    for xx in 0..<gainGridX {
-                        let a = img * nodesPerImage + y * gainGridX + xx
-                        A[a * N + a] += mu
-                        for b in [xx + 1 < gainGridX ? a + 1 : -1, y + 1 < gainGridY ? a + gainGridX : -1] where b >= 0 {
-                            A[a * N + a] += lambda; A[b * N + b] += lambda
-                            A[a * N + b] -= lambda; A[b * N + a] -= lambda
+            spVal.withUnsafeMutableBufferPointer { Sp in
+            rowPtr.withUnsafeBufferPointer { Rpb in
+            colIdx.withUnsafeBufferPointer { Cib in
+                let SP = Sp.baseAddress!, RP = Rpb.baseAddress!, CI = Cib.baseAddress!
+                @inline(__always) func findCol(_ r: Int, _ c: Int32) -> Int {
+                    var lo = RP[r], hi = RP[r + 1] - 1
+                    while lo <= hi {
+                        let mid = (lo + hi) >> 1
+                        let v = CI[mid]
+                        if v == c { return mid }
+                        if v < c { lo = mid + 1 } else { hi = mid - 1 }
+                    }
+                    return diagPos[r]
+                }
+                for img in 0..<n {
+                    for y in 0..<gainGridY {
+                        for xx in 0..<gainGridX {
+                            let a = img * nodesPerImage + y * gainGridX + xx
+                            SP[diagPos[a]] += mu
+                            if xx + 1 < gainGridX {
+                                let b = a + 1
+                                SP[diagPos[a]] += lambda; SP[diagPos[b]] += lambda
+                                SP[findCol(a, Int32(b))] -= lambda; SP[findCol(b, Int32(a))] -= lambda
+                            }
+                            if y + 1 < gainGridY {
+                                let b = a + gainGridX
+                                SP[diagPos[a]] += lambda; SP[diagPos[b]] += lambda
+                                SP[findCol(a, Int32(b))] -= lambda; SP[findCol(b, Int32(a))] -= lambda
+                            }
                         }
                     }
                 }
-            }
-            // A 极稀疏：每个节点只与本图相邻的节点及重叠图的少数节点相关（几十个非零元，N 约 2000）。
-            // 转成 CSR 再做共轭梯度，每次矩阵乘向量只算非零元，比稠密乘法快两个数量级，解完全相同
-            var rowPtr = [Int](repeating: 0, count: N + 1)
-            var colIdx: [Int32] = [], spVal: [Double] = []
-            colIdx.reserveCapacity(N * 64); spVal.reserveCapacity(N * 64)
-            A.withUnsafeBufferPointer { ap in
-                for i in 0..<N {
-                    let row = ap.baseAddress! + i * N
-                    for j in 0..<N where row[j] != 0 { colIdx.append(Int32(j)); spVal.append(row[j]) }
-                    rowPtr[i + 1] = colIdx.count
-                }
-            }
+            } } }
             func spmv(_ v: [Double], _ out: inout [Double]) {
                 for i in 0..<N {
                     var acc = 0.0
@@ -165,24 +261,44 @@ func solveGainFields(vals: [[Float]], uv: [[Float]], plane: Int, count n: Int, s
                     out[i] = acc
                 }
             }
-            // 共轭梯度（以上一轮的解为初值）
+            // Jacobi 预处理共轭梯度（以上一轮的解为初值）
+            var invDiag = [Double](repeating: 1, count: N)
+            for i in 0..<N { let d = spVal[diagPos[i]]; invDiag[i] = d > 1e-30 ? 1 / d : 1 }
             var Ap = [Double](repeating: 0, count: N)
             spmv(x, &Ap)
-            var r = (0..<N).map { rhs[$0] - Ap[$0] }, p = r
-            var rr = r.reduce(0) { $0 + $1 * $1 }
-            let stop = rhs.reduce(0) { $0 + $1 * $1 } * 1e-14
+            var r = [Double](repeating: 0, count: N), z = r, p = r
+            var rr = 0.0, rz = 0.0
+            for k in 0..<N {
+                let rk = rhs[k] - Ap[k]
+                r[k] = rk
+                let zk = invDiag[k] * rk
+                z[k] = zk; p[k] = zk
+                rr += rk * rk
+                rz += rk * zk
+            }
+            let rhsTol = rhs.reduce(0) { $0 + $1 * $1 } * stop
             for _ in 0..<min(4 * N, 1500) {
-                if rr <= stop { break }
+                if rr <= rhsTol || rz <= 0 { break }
                 spmv(p, &Ap)
                 var pAp = 0.0
                 for k in 0..<N { pAp += p[k] * Ap[k] }
                 if pAp <= 0 { break }
-                let alpha = rr / pAp
-                for k in 0..<N { x[k] += alpha * p[k]; r[k] -= alpha * Ap[k] }
-                let rr2 = r.reduce(0) { $0 + $1 * $1 }
-                let beta = rr2 / rr
-                rr = rr2
-                for k in 0..<N { p[k] = r[k] + beta * p[k] }
+                let alpha = rz / pAp
+                var rrNew = 0.0, rzNew = 0.0
+                for k in 0..<N {
+                    x[k] += alpha * p[k]
+                    let rk = r[k] - alpha * Ap[k]
+                    r[k] = rk
+                    let zk = invDiag[k] * rk
+                    z[k] = zk
+                    rrNew += rk * rk
+                    rzNew += rk * zk
+                }
+                rr = rrNew
+                if rr <= rhsTol { break }
+                let beta = rzNew / rz
+                rz = rzNew
+                for k in 0..<N { p[k] = z[k] + beta * p[k] }
             }
             if irls == 3 { break }
             for s in 0..<nObs {
@@ -417,7 +533,7 @@ func rankFilter(_ a: [Float], w: Int, h: Int, rx: Int, ry: Int, isMin: Bool) -> 
 /// 旧的固定肩部不管增益多少都把 0.8 以上压缩到斜率 0.37，锁定曝光的组（增益≈1）也被压，云的层次被抹平。
 @inline(__always) func rangeShoulder(_ m: Float, logR: Float) -> Float {
     if m <= shoulderKnee { return m }
-    let R = expf(max(logR, 0))
+    let R = expf(min(max(logR, 0), 4.0))
     let a = (R - 1) / ((1 - shoulderKnee) * max(R - shoulderKnee, 1e-3))
     return shoulderKnee + (m - shoulderKnee) / (1 + a * (m - shoulderKnee))
 }

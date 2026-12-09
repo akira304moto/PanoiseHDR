@@ -115,7 +115,7 @@ Handles residual handheld foreground/background parallax that a single rotation 
 
 ### 5. Exposure Matching, Exposure Recovery & HDR Unification (`Exposure.swift`)
 
-* **Per-Channel Sparse Grid**: Fits a `16×12` smooth RGB gain field per frame in log space via IRLS + sparse conjugate gradient, automatically down-weighting parallax/content mismatches to avoid halos around trees.
+* **Per-Channel Sparse Grid**: Fits a `16×12` smooth RGB gain field per frame in log space via IRLS + direct sparse CSR Jacobi-preconditioned conjugate gradient, automatically down-weighting parallax/content mismatches to avoid halos around trees.
 * **Two Exposure Modes (Sidebar "Exposure Recovery" Toggle)**:
   * **Off (Default)**: Unifies overlap exposure, relaxes large-scale gains back by 80% (`relaxExposure`) while keeping overlaps seamless, and anchors highlights (`anchorHighlights`, gain ≤ 1) to preserve the original scene's macro tonal gradient.
   * **On (Exposure Recovery)**: Skips large-scale relaxation to undo smartphone auto-exposure brightening on dark sides, paired with:
@@ -162,7 +162,7 @@ The quality slider is calibrated to JPEG (default 80%). HEIC maps to perceptuall
 ## Memory Control & Debug Variables
 
 * **Immediate Large-Buffer Reclamation**: `Info.plist` sets `MallocLargeCache=0` via `LSEnvironment` so multi-GB image planes and pyramids are returned to macOS immediately after stitching (`build.sh` runs `lsregister -f` to refresh Launch Services).
-* **Force CPU Path**: Launch with `PANO_NOGPU=1` to bypass Metal GPU and verify bit-level agreement with the CPU path.
+* **Force CPU Path**: Launch with `PANO_NOGPU=1` to bypass Metal GPU and verify bit-level agreement with the CPU path. `PANO_NOFLOW=1` skips local parallax optical flow while preserving pre-render rotation and horizon geometry.
 
 ## Shooting Tips
 

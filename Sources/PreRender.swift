@@ -14,6 +14,7 @@ struct PreXform {
     let xo: Double, w1: Double, h1: Double    // 旋转后外接框：左边界、宽、高（不含竖直余量）
     let yo: Double
     let lut: [Double]                 // 曲线表：等分 [0,1]，值为 画布高度 h1 的比例（正 = 内容下移）
+    let lutFloat: [Float]
     let bounds: IRect                 // 校正后的画布范围（含竖直余量）
     static let lutN = 1025
 
@@ -31,6 +32,7 @@ struct PreXform {
             for k in 0..<PreXform.lutN { tab[k] = curve.value(Double(k) / Double(PreXform.lutN - 1)) }
         }
         lut = tab
+        lutFloat = tab.map(Float.init)
         let m = tab.map { abs($0) }.max() ?? 0
         let pad = fullPad ? Int(ceil(HorizonCurve.limit * h1)) + 1 : (m < 1e-9 ? 0 : Int(ceil(m * h1)) + 1)
         bounds = IRect(x0: Int(xo), y0: Int(yo) - pad, x1: Int(xo + w1), y1: Int(yo + h1) + pad)

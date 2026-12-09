@@ -96,6 +96,11 @@ func waveCorrect(_ cams: inout [Camera]) {
     }
     var fwd = zSum - simd_dot(zSum, down) * down
     if simd_length(fwd) < 1e-9 { fwd = cams[0].R.columns.2 - simd_dot(cams[0].R.columns.2, down) * down }
+    if simd_length(fwd) < 1e-9 { fwd = cams[0].R.columns.0 - simd_dot(cams[0].R.columns.0, down) * down }
+    if simd_length(fwd) < 1e-9 {
+        let seed = abs(down.x) < 0.9 ? Vec3(1, 0, 0) : Vec3(0, 0, 1)
+        fwd = seed - simd_dot(seed, down) * down
+    }
     fwd = simd_normalize(fwd)
     let right = simd_normalize(simd_cross(down, fwd))
     let W = Mat3(rows: [right, down, fwd])
@@ -112,8 +117,9 @@ func waveCorrect(_ cams: inout [Camera]) {
 func levelByVerticals(_ cams: inout [Camera], lumas: [(w: Int, h: Int, k: Int, px: [Float])]) -> Double? {
     let d0 = Vec3(0, 1, 0)
     let cand = sin(6.0 * .pi / 180)
-    var normals: [(Vec3, Double)] = []
-    let lock = NSLock()
+    var perCam = [[(Vec3, Double)]](repeating: [], count: cams.count)
+    perCam.withUnsafeMutableBufferPointer { pcp in
+    let P = pcp.baseAddress!
     parallelFor(cams.count) { ci in
         let L = lumas[ci], cam = cams[ci], w = L.w, h = L.h
         guard w > 16, h > 16 else { return }
@@ -162,8 +168,10 @@ func levelByVerticals(_ cams: inout [Camera], lumas: [(w: Int, h: Int, k: Int, p
             }
             y += 2
         }
-        lock.lock(); normals.append(contentsOf: local); lock.unlock()
+        P[ci] = local
     }
+    }
+    let normals = perCam.flatMap { $0 }
     guard normals.count >= 200 else { return nil }
 
     // 竖直线须分布在足够不同的方位上，否则只能约束一个分量
@@ -398,47 +406,11 @@ func fillHolesInPlace(_ D: UnsafeMutablePointer<Float>, channels nc: Int, valid 
 }
 
 func fillHoles(_ data: inout [Float], channels nc: Int, valid: [Float], w: Int, h: Int) {
-    if w < 2 || h < 2 || !valid[0..<(w * h)].contains(where: { $0 <= 0 }) { return }
-    let pl = w * h
-    let w2 = (w + 1) / 2, h2 = (h + 1) / 2, pl2 = w2 * h2
-    var small = [Float](repeating: 0, count: pl2 * nc)
-    var sv = [Float](repeating: 0, count: pl2)
-    data.withUnsafeBufferPointer { dp in
-    valid.withUnsafeBufferPointer { vp in
-    small.withUnsafeMutableBufferPointer { sp in
-    sv.withUnsafeMutableBufferPointer { svp in
-        let D = dp.baseAddress!, V = vp.baseAddress!, S = sp.baseAddress!, SV = svp.baseAddress!
-        parallelFor(h2) { y in
-            for x in 0..<w2 {
-                var ws: Float = 0
-                var acc = SIMD8<Float>(repeating: 0)
-                for dy in 0..<2 { for dx in 0..<2 {
-                    let xx = 2 * x + dx, yy = 2 * y + dy
-                    if xx >= w || yy >= h { continue }
-                    let v = V[yy * w + xx]
-                    if v > 0 { ws += v; for c in 0..<nc { acc[c] += v * D[c * pl + yy * w + xx] } }
-                } }
-                if ws > 0 {
-                    for c in 0..<nc { S[c * pl2 + y * w2 + x] = acc[c] / ws }
-                    SV[y * w2 + x] = 1
-                }
-            }
-        }
-    } } } }
-    if !sv.contains(where: { $0 > 0 }) { return }
-    fillHoles(&small, channels: nc, valid: sv, w: w2, h: h2)
-    small.withUnsafeBufferPointer { sp in
     data.withUnsafeMutableBufferPointer { dp in
-    valid.withUnsafeBufferPointer { vp in
-        let S = sp.baseAddress!, D = dp.baseAddress!, V = vp.baseAddress!
-        parallelFor(h) { y in
-            for x in 0..<w where V[y * w + x] <= 0 {
-                let fx = min(max((Float(x) + 0.5) / 2 - 0.5, 0), Float(w2 - 1))
-                let fy = min(max((Float(y) + 0.5) / 2 - 0.5, 0), Float(h2 - 1))
-                for c in 0..<nc { D[c * pl + y * w + x] = sampleBilinear(S + c * pl2, w2, h2, fx, fy) }
-            }
+        valid.withUnsafeBufferPointer { vp in
+            fillHolesInPlace(dp.baseAddress!, channels: nc, valid: vp.baseAddress!, w: w, h: h)
         }
-    } } }
+    }
 }
 
 /// 全景裁剪矩形（直方图栈法枚举所有极大矩形）。
@@ -503,10 +475,16 @@ final class MultiBandBlender {
         if need <= cap { return }
         release()
         cap = need
-        scratch = .allocate(capacity: need / 2 + w + h + 16)
-        upBuf = SharedFloats(count: need, gpu: gpu)
         gBufs = (0..<2).map { _ in SharedFloats(count: (need / 4 + w + h) * channels, gpu: gpu) }
         mBufs = (0..<2).map { _ in SharedFloats(count: need / 4 + w + h, gpu: gpu) }
+    }
+
+    private func ensureCPUBufs(_ w: Int, _ h: Int) {
+        let need = (w + 2) * (h + 2)
+        if scratch == nil || upBuf == nil {
+            scratch = .allocate(capacity: need / 2 + w + h + 16)
+            upBuf = SharedFloats(count: need, gpu: nil)
+        }
     }
 
     /// 添加一张图块（起点对齐到 2^levels，宽高任意；data 为 channels 个连续平面），边建拉普拉斯金字塔边累加
@@ -525,11 +503,13 @@ final class MultiBandBlender {
     }
 
     private func feedGPU(_ gpu: GPUResampler, data: MTLBuffer, mask: MTLBuffer, rect: IRect) -> Bool {
-        guard let up = upBuf?.mtl, gBufs.allSatisfy({ $0.mtl != nil }), mBufs.allSatisfy({ $0.mtl != nil }),
+        guard gBufs.allSatisfy({ $0.mtl != nil }), mBufs.allSatisfy({ $0.mtl != nil }),
               acc.allSatisfy({ $0?.mtl != nil }), wsum.allSatisfy({ $0?.mtl != nil }),
               let cb = gpu.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return false }
+        var ended = false
+        defer { if !ended { enc.endEncoding() } }
         struct PyrP { var w, h, w2, h2, srcPlane, dstPlane: Int32 }
-        struct AccP { var pw, ph, ox, oy, LW, LP, gPlane, c, last: Int32 }
+        struct PyrAccP { var pw, ph, ws, hs, ox, oy, LW, LP, gPlane, uPlane, last: Int32 }
         let nc = channels
         let tg = MTLSize(width: 16, height: 16, depth: 1)
         var G = data, M = mask
@@ -547,22 +527,15 @@ final class MultiBandBlender {
                 enc.setBuffer(G, offset: 0, index: 1); enc.setBuffer(nextG, offset: 0, index: 2)
                 enc.dispatchThreads(MTLSize(width: pw2, height: ph2, depth: nc), threadsPerThreadgroup: tg)
             }
-            for c in 0..<nc {
-                if l < levels {
-                    var p = PyrP(w: Int32(pw), h: Int32(ph), w2: Int32(pw2), h2: Int32(ph2), srcPlane: Int32(pl2), dstPlane: Int32(pl))
-                    enc.setComputePipelineState(gpu.pyrUpP)
-                    enc.setBytes(&p, length: MemoryLayout<PyrP>.stride, index: 0)
-                    enc.setBuffer(nextG, offset: c * pl2 * 4, index: 1); enc.setBuffer(up, offset: 0, index: 2)
-                    enc.dispatchThreads(MTLSize(width: pw, height: ph, depth: 1), threadsPerThreadgroup: tg)
-                }
-                var a = AccP(pw: Int32(pw), ph: Int32(ph), ox: Int32(ox), oy: Int32(oy), LW: Int32(LW), LP: Int32(LP),
-                             gPlane: Int32(pl), c: Int32(c), last: l == levels ? 1 : 0)
-                enc.setComputePipelineState(gpu.accumP)
-                enc.setBytes(&a, length: MemoryLayout<AccP>.stride, index: 0)
-                enc.setBuffer(G, offset: 0, index: 1); enc.setBuffer(up, offset: 0, index: 2); enc.setBuffer(M, offset: 0, index: 3)
-                enc.setBuffer(A, offset: 0, index: 4); enc.setBuffer(WS, offset: 0, index: 5)
-                enc.dispatchThreads(MTLSize(width: pw, height: ph, depth: 1), threadsPerThreadgroup: tg)
-            }
+            var ap = PyrAccP(pw: Int32(pw), ph: Int32(ph), ws: Int32(pw2), hs: Int32(ph2), ox: Int32(ox), oy: Int32(oy),
+                             LW: Int32(LW), LP: Int32(LP), gPlane: Int32(pl), uPlane: Int32(pl2), last: l == levels ? 1 : 0)
+            enc.setComputePipelineState(gpu.pyrUpAccumP)
+            enc.setBytes(&ap, length: MemoryLayout<PyrAccP>.stride, index: 0)
+            enc.setBuffer(G, offset: 0, index: 1)
+            enc.setBuffer(l < levels ? nextG : G, offset: 0, index: 2)
+            enc.setBuffer(M, offset: 0, index: 3)
+            enc.setBuffer(A, offset: 0, index: 4); enc.setBuffer(WS, offset: 0, index: 5)
+            enc.dispatchThreads(MTLSize(width: pw, height: ph, depth: nc), threadsPerThreadgroup: tg)
             if l < levels {
                 var p = PyrP(w: Int32(pw), h: Int32(ph), w2: Int32(pw2), h2: Int32(ph2), srcPlane: Int32(pl), dstPlane: Int32(pl2))
                 enc.setComputePipelineState(gpu.pyrDownP)
@@ -574,6 +547,7 @@ final class MultiBandBlender {
             }
         }
         enc.endEncoding()
+        ended = true
         cb.commit()
         cb.waitUntilCompleted()
         return cb.status == .completed
@@ -581,6 +555,7 @@ final class MultiBandBlender {
 
     func feed(data: UnsafePointer<Float>, mask: UnsafePointer<Float>, rect: IRect) {
         ensure(rect.w, rect.h)
+        ensureCPUBufs(rect.w, rect.h)
         let nc = channels
         let T = scratch!, U = upBuf!.ptr
         var G = data

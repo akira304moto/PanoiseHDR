@@ -1,5 +1,6 @@
 import Foundation
 import simd
+import Accelerate
 
 // MARK: - 视差的局部对齐（光流）
 
@@ -35,7 +36,6 @@ struct DisplacementField {
 /// - step: 网格步长（画布像素）
 /// - lumaAt: (图像, 画布 X, 画布 Y) -> 曝光统一后的亮度（编码域），无效返回 nil
 func computeDisplacementFields(maps: [WarpMap], boxes: [IRect], canvas: IRect, step: Int,
-                               base: ((Double, Double) -> (Float, Float))? = nil,
                                progress: ((Double) -> Void)? = nil,
                                lumaAt: (Int, Double, Double) -> Float?) -> [DisplacementField?] {
     let n = maps.count
@@ -43,22 +43,14 @@ func computeDisplacementFields(maps: [WarpMap], boxes: [IRect], canvas: IRect, s
     // 各图在网格坐标中的范围
     func gridRect(_ b: IRect) -> IRect {
         IRect(x0: max(0, (b.x0 - canvas.x0) / G), y0: max(0, (b.y0 - canvas.y0) / G),
-              x1: min((canvas.w + G - 1) / G, (b.x1 - canvas.x0 + G - 1) / G + 1),
-              y1: min((canvas.h + G - 1) / G, (b.y1 - canvas.y0 + G - 1) / G + 1))
+              x1: min((canvas.w + G - 1) / G + 1, (b.x1 - canvas.x0 + G - 1) / G + 1),
+              y1: min((canvas.h + G - 1) / G + 1, (b.y1 - canvas.y0 + G - 1) / G + 1))
     }
     var fields: [DisplacementField?] = (0..<n).map { i in
         let r = gridRect(boxes[i])
         guard !r.isEmpty else { return nil }
-        var f = DisplacementField(canvasX0: canvas.x0, canvasY0: canvas.y0, x0: r.x0, y0: r.y0, w: r.w, h: r.h, step: G,
-                                  dx: [Float](repeating: 0, count: r.w * r.h), dy: [Float](repeating: 0, count: r.w * r.h))
-        // 渲染前的旋转 / 地平线校正：位移场的初值 = 画布坐标到校正前坐标的位移（光流在它之上累加）
-        if let base {
-            for gy in 0..<r.h { for gx in 0..<r.w {
-                let (a, b) = base(Double(canvas.x0 + (r.x0 + gx) * G), Double(canvas.y0 + (r.y0 + gy) * G))
-                f.dx[gy * r.w + gx] = a; f.dy[gy * r.w + gx] = b
-            } }
-        }
-        return f
+        return DisplacementField(canvasX0: canvas.x0, canvasY0: canvas.y0, x0: r.x0, y0: r.y0, w: r.w, h: r.h, step: G,
+                                 dx: [Float](repeating: 0, count: r.w * r.h), dy: [Float](repeating: 0, count: r.w * r.h))
     }
     var pairs: [(Int, Int, IRect)] = []
     for i in 0..<n { for j in (i + 1)..<n {
@@ -314,15 +306,12 @@ func robustFlow(_ I0: [Float], _ V0: [Float], _ I1: [Float], _ V1: [Float], w: I
     // 视差来自平移，各深度的位移都沿同一方向（对极方向，侧向平移时为水平）。
     // 用可靠位置的光流估计这个方向，之后只保留沿它的分量：水面上的旋涡状误差被去掉，
     // 与该方向平行的结构（栏杆、海平面、楼层线）不会被扭弯。整体位移很小（没有视差）时不做局部对齐
-    var sxx: Float = 0, syy: Float = 0, sxy: Float = 0, sw: Float = 0
+    var sxx: Float = 0, sw: Float = 0
     for k in 0..<N where c[k] > 0.3 {
-        sxx += c[k] * u[k] * u[k]; syy += c[k] * v[k] * v[k]; sxy += c[k] * u[k] * v[k]; sw += c[k]
+        sxx += c[k] * u[k] * u[k]; sw += c[k]
     }
     if sw < 50 { return nil }
     if !fine && sxx / sw < 0.25 { return nil }   // 水平方向均方根位移不到 0.5 个网格像素
-    // 手持摇摄的视差来自左右平移，方向是水平的；估出的斜向分量多半来自水波等运动，照搬会把海平面推弯，
-    // 所以只保留水平分量
-    let dirX: Float = 1, dirY: Float = 0
     let twoD = fine
     // 归一化卷积：小尺度保留各楼自己的位移，大尺度把结果外推到无纹理处
     var cu = [Float](repeating: 0, count: N), cv = cu
@@ -355,8 +344,8 @@ func robustFlow(_ I0: [Float], _ V0: [Float], _ I1: [Float], _ V1: [Float], w: I
         let fu2 = sc2[k] > 1e-6 ? su2[k] / sc2[k] : 0, fv2 = sc2[k] > 1e-6 ? sv2[k] / sc2[k] : 0
         let fu1 = sc1[k] > 1e-6 ? su1[k] / sc1[k] : fu2, fv1 = sc1[k] > 1e-6 ? sv1[k] / sc1[k] : fv2
         let a = min(1, sc1[k] / 0.3)
-        al[k] = (a * fu1 + (1 - a) * fu2) * dirX + (a * fv1 + (1 - a) * fv2) * dirY
-        if twoD { al[k] = a * fu1 + (1 - a) * fu2; alV[k] = a * fv1 + (1 - a) * fv2 }
+        al[k] = a * fu1 + (1 - a) * fu2
+        if twoD { alV[k] = a * fv1 + (1 - a) * fv2 }
     }
     if twoD {
         var ou = al, ov = alV
@@ -375,12 +364,11 @@ func robustFlow(_ I0: [Float], _ V0: [Float], _ I1: [Float], _ V1: [Float], w: I
     al = verticalBlur(al, w: w, h: h, sigma: 300)
     var ou = [Float](repeating: 0, count: N), ov = ou
     for k in 0..<N {
-        let along = al[k]
-        ou[k] = along * dirX
-        ov[k] = along * dirY
+        ou[k] = al[k]
+        ov[k] = 0
         // 超出合理范围的视为失败（全局对齐后的残余视差不会太大）
-        let m = (ou[k] * ou[k] + ov[k] * ov[k]).squareRoot(), lim = min(40, Float(min(w, h)) * 0.1)
-        if m > lim { ou[k] *= lim / m; ov[k] *= lim / m }
+        let m = abs(ou[k]), lim = min(40, Float(min(w, h)) * 0.1)
+        if m > lim { ou[k] *= lim / m }
     }
     return (ou, ov)
 }
@@ -395,13 +383,14 @@ func robustFlow(_ I0: [Float], _ V0: [Float], _ I1: [Float], _ V1: [Float], w: I
 /// - band: 窄带半宽（画布像素）
 func refineFieldsAtSeams(maps: [WarpMap], canvas: IRect, proj: Projection, scale s: Double,
                          grays: [Gray16], gains: [[Float]], fields: inout [DisplacementField?],
-                         seams: SeamLabels, step G: Int, band: Int = 150, progress: ((Double) -> Void)? = nil) {
+                         seams: SeamLabels, step G: Int, band: Int = 150, pre: PreXform? = nil,
+                         progress: ((Double) -> Void)? = nil) {
     let w2 = seams.w, h2 = seams.h, L = seams.labels
     struct Acc { var x0 = Int.max, y0 = Int.max, x1 = Int.min, y1 = Int.min; var pts: [(Int, Int)] = [] }
     var acc = [Int: Acc]()
-    func add(_ a: UInt8, _ b: UInt8, _ hx: Int, _ hy: Int) {
-        guard a != 255, b != 255, a != b else { return }
-        let key = Int(min(a, b)) * 256 + Int(max(a, b))
+    func add(_ a: UInt16, _ b: UInt16, _ hx: Int, _ hy: Int) {
+        guard a != SeamLabels.empty, b != SeamLabels.empty, a != b else { return }
+        let key = (Int(min(a, b)) << 16) | Int(max(a, b))
         var v = acc[key] ?? Acc()
         v.x0 = min(v.x0, hx); v.x1 = max(v.x1, hx); v.y0 = min(v.y0, hy); v.y1 = max(v.y1, hy)
         v.pts.append((hx, hy))
@@ -418,11 +407,13 @@ func refineFieldsAtSeams(maps: [WarpMap], canvas: IRect, proj: Projection, scale
     let base = fields
     // 曝光统一、已有位移之后的亮度（编码域）；无效返回 nil
     func luma(_ i: Int, _ X: Double, _ Y: Double) -> Float? {
-        var d = proj.inverse(X / s, Y / s)
+        var sx = X, sy = Y
         if let sf = base[i] {
             let (dx, dy) = sf.at(X, Y)
-            if dx != 0 || dy != 0 { d = proj.inverse((X + Double(dx)) / s, (Y + Double(dy)) / s) }
+            sx += Double(dx); sy += Double(dy)
         }
+        let q = pre?.inverse(sx, sy) ?? Vec2(sx, sy)
+        let d = proj.inverse(q.x / s, q.y / s)
         guard let p = maps[i].project(d), p.x >= 2, p.y >= 2,
               p.x <= Double(grays[i].w - 3), p.y <= Double(grays[i].h - 3) else { return nil }
         var v = grays[i].px.withUnsafeBufferPointer { sampleBilinear16($0.baseAddress!, grays[i].w, grays[i].h, p.x, p.y) }
@@ -433,21 +424,28 @@ func refineFieldsAtSeams(maps: [WarpMap], canvas: IRect, proj: Projection, scale
         return v
     }
 
-    var applied: [(i: Int, j: Int, gx0: Int, gy0: Int, w: Int, h: Int, u: [Float], v: [Float], taper: [Float])] = []
+    typealias RefineItem = (i: Int, j: Int, gx0: Int, gy0: Int, w: Int, h: Int, u: [Float], v: [Float], taper: [Float])
     let keys = acc.keys.sorted()
-    for (n, key) in keys.enumerated() {
-        progress?(Double(n) / Double(keys.count))
+    var pairResults = [RefineItem?](repeating: nil, count: keys.count)
+    let pLock = NSLock()
+    var donePairs = 0
+    parallelFor(keys.count) { pi in
+        defer {
+            pLock.lock(); donePairs += 1; let f = Double(donePairs) / Double(keys.count); pLock.unlock()
+            progress?(f)
+        }
+        let key = keys[pi]
         let a = acc[key]!
-        guard a.pts.count >= 16 else { continue }
-        let i = key / 256, j = key % 256
-        guard let fi = base[i], let fj = base[j] else { continue }
+        guard a.pts.count >= 16 else { return }
+        let i = key >> 16, j = key & 0xFFFF
+        guard let fi = base[i], let fj = base[j] else { return }
         // 窄带在位移场网格中的范围（网格与画布对齐：画布坐标 = canvas.x0 + 网格下标 × G）
         let gx0 = max(max(fi.x0, fj.x0), max(0, (2 * a.x0 - band) / G))
         let gy0 = max(max(fi.y0, fj.y0), max(0, (2 * a.y0 - band) / G))
         let gx1 = min(min(fi.x0 + fi.w, fj.x0 + fj.w), (2 * a.x1 + band) / G + 1)
         let gy1 = min(min(fi.y0 + fi.h, fj.y0 + fj.h), (2 * a.y1 + band) / G + 1)
         let w = gx1 - gx0, h = gy1 - gy0
-        guard w >= 16, h >= 16 else { continue }
+        guard w >= 16, h >= 16 else { return }
         let N = w * h
 
         // 到接缝的距离（倒角变换，单位：网格像素）
@@ -495,10 +493,10 @@ func refineFieldsAtSeams(maps: [WarpMap], canvas: IRect, proj: Projection, scale
                 }
             }
         } } } } }
-        guard taper.filter({ $0 > 0.5 }).count >= 256 else { continue }
+        guard taper.filter({ $0 > 0.5 }).count >= 256 else { return }
         // 窄带之外不参与光流
         for k in 0..<N where taper[k] == 0 { V0[k] = 0; V1[k] = 0 }
-        guard let (u, v) = robustFlow(I0, V0, I1, V1, w: w, h: h, fine: true) else { continue }
+        guard let (u, v) = robustFlow(I0, V0, I1, V1, w: w, h: h, fine: true) else { return }
 
         // 验证：靠近接缝、有纹理处，对齐后两图的差异必须明显下降，否则放弃（水波、重复纹理上的光流多为错配）
         var e0: Float = 0, e1: Float = 0
@@ -511,15 +509,15 @@ func refineFieldsAtSeams(maps: [WarpMap], canvas: IRect, proj: Projection, scale
             let sx = min(max(Float(x) + u[k], 0), Float(w - 1)), sy = min(max(Float(y) + v[k], 0), Float(h - 1))
             e1 += abs(bilinear(I1, w, h, sx, sy) - I0[k])
         } }
-        if !(e0 > 0 && e1 < 0.8 * e0) { continue }
+        if !(e0 > 0 && e1 < 0.8 * e0) { return }
         let conf = flowConfidence(I0, V0, I1, V1, u: u, v: v, w: w, h: h)
         for k in 0..<N { taper[k] *= conf[k] }
-        guard taper.contains(where: { $0 > 0.05 }) else { continue }
-        applied.append((i, j, gx0, gy0, w, h, u, v, taper))
+        guard taper.contains(where: { $0 > 0.05 }) else { return }
+        pairResults[pi] = (i, j, gx0, gy0, w, h, u, v, taper)
     }
 
-    // 所有对都基于同一份原有位移场算好之后再统一累加，结果与处理顺序无关
-    for r0 in applied {
+    // 所有对都基于同一份原有位移场算好之后再按确定顺序统一累加，结果与线程调度顺序无关
+    for r0 in pairResults.compactMap({ $0 }) {
         // 逐点置信度、光流在窗口内逐行飘动，叠在一起会让接缝附近的楼边 / 窗列抖成波浪（第 5 组 Weston 楼左立面）：
         // 先把「权重 × 位移」沿竖直方向轻度平滑（σ15 行、半径 45 行），位移仍保留接缝处错台所需的局部变化
         var r = r0
@@ -527,7 +525,6 @@ func refineFieldsAtSeams(maps: [WarpMap], canvas: IRect, proj: Projection, scale
         for k in 0..<tu.count { tu[k] = r.taper[k] * r.u[k]; tv[k] = r.taper[k] * r.v[k] }
         r.u = verticalBlur(tu, w: r.w, h: r.h, sigma: 60, maxRadius: 180)
         r.v = tv
-        r.taper = [Float](repeating: 1, count: tu.count)
         for (img, sign) in [(r.i, Float(-0.5)), (r.j, Float(0.5))] {
             guard var f = fields[img] else { continue }
             for y in 0..<r.h {
@@ -536,10 +533,11 @@ func refineFieldsAtSeams(maps: [WarpMap], canvas: IRect, proj: Projection, scale
                 for x in 0..<r.w {
                     let fx = r.gx0 + x - f.x0
                     guard fx >= 0 && fx < f.w else { continue }
-                    let k = y * r.w + x, t = r.taper[k] * sign * Float(G)
-                    if t == 0 { continue }
-                    f.dx[fy * f.w + fx] += t * r.u[k]
-                    f.dy[fy * f.w + fx] += t * r.v[k]
+                    let k = y * r.w + x, s = sign * Float(G)
+                    let du = s * r.u[k], dv = s * r.v[k]
+                    if du == 0 && dv == 0 { continue }
+                    f.dx[fy * f.w + fx] += du
+                    f.dy[fy * f.w + fx] += dv
                 }
             }
             fields[img] = f
@@ -595,16 +593,47 @@ func flowConfidence(_ I0: [Float], _ V0: [Float], _ I1: [Float], _ V1: [Float], 
 /// 只沿竖直方向的高斯模糊（边界截断并归一化），窗口半径最多 maxRadius 行：
 /// 远处的塔与下方很远的前景楼不会互相混合，而楼边附近（树叶遮挡处）的位移仍被充分平均
 private func verticalBlur(_ a: [Float], w: Int, h: Int, sigma: Float, maxRadius: Int = 500) -> [Float] {
+    guard w > 0, h > 0, sigma > 0 else { return a }
     let r = min(Int(ceil(3 * sigma)), maxRadius)
     var k = [Float](repeating: 0, count: 2 * r + 1)
     for i in -r...r { k[i + r] = expf(-Float(i * i) / (2 * sigma * sigma)) }
-    var o = [Float](repeating: 0, count: a.count)
+    // 预计算每行的归一化核（边界截断权重之和仅与 y 有关，与列无关）
+    let span = 2 * r + 1
+    var rowW = [Float](repeating: 0, count: h * span)
+    var rowRange = [(Int, Int)](repeating: (0, 0), count: h)
     for y in 0..<h {
         let y0 = max(0, y - r), y1 = min(h - 1, y + r)
-        for x in 0..<w {
-            var s: Float = 0, ws: Float = 0
-            for yy in y0...y1 { let wt = k[yy - y + r]; s += wt * a[yy * w + x]; ws += wt }
-            o[y * w + x] = s / ws
+        rowRange[y] = (y0, y1)
+        var ws: Float = 0
+        for yy in y0...y1 { ws += k[yy - y + r] }
+        let inv = 1 / ws
+        let base = y * span
+        for yy in y0...y1 { rowW[base + (yy - y0)] = k[yy - y + r] * inv }
+    }
+    var o = [Float](repeating: 0, count: a.count)
+    let colTile = 256, rowTile = 16
+    let colGroups = (w + colTile - 1) / colTile
+    let rowGroups = (h + rowTile - 1) / rowTile
+    a.withUnsafeBufferPointer { ap in
+        o.withUnsafeMutableBufferPointer { op in
+            rowW.withUnsafeBufferPointer { wp in
+                let A = ap.baseAddress!, O = op.baseAddress!, W = wp.baseAddress!
+                parallelFor(rowGroups * colGroups) { job in
+                    let rg = job / colGroups, cg = job % colGroups
+                    let yr0 = rg * rowTile, yr1 = min(h, yr0 + rowTile)
+                    let x0 = cg * colTile, n = min(w, x0 + colTile) - x0
+                    let vlen = vDSP_Length(n)
+                    for y in yr0..<yr1 {
+                        let (y0, y1) = rowRange[y]
+                        let dst = O + y * w + x0
+                        let wBase = W + y * span
+                        for yy in y0...y1 {
+                            var wt = wBase[yy - y0]
+                            vDSP_vsma(A + yy * w + x0, 1, &wt, dst, 1, dst, 1, vlen)
+                        }
+                    }
+                }
+            }
         }
     }
     return o

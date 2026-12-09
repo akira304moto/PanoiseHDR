@@ -13,13 +13,6 @@ let sharedCIContext = CIContext(options: [
     .cacheIntermediates: false,
 ])
 
-/// 导出专用：半精度工作格式，CoreImage 内部的全尺寸中间结果减半（对 8/10 位输出与增益图精度足够）
-let exportCIContext = CIContext(options: [
-    .workingColorSpace: linearP3,
-    .workingFormat: CIFormat.RGBAh,
-    .cacheIntermediates: false,
-])
-
 enum StitchError: LocalizedError {
     case message(String)
     var errorDescription: String? { if case .message(let m) = self { return m }; return nil }
@@ -46,7 +39,7 @@ func renderPlanar(_ image: CIImage, colorSpace: CGColorSpace, scale: Double = 1)
     var w = Int(image.extent.width.rounded()), h = Int(image.extent.height.rounded())
     if scale < 0.999 {
         img = img.applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: scale, kCIInputAspectRatioKey: 1.0])
-        w = Int((Double(w) * scale).rounded(.down)); h = Int((Double(h) * scale).rounded(.down))
+        w = Int((Double(w) * scale + 1e-9).rounded(.down)); h = Int((Double(h) * scale + 1e-9).rounded(.down))
     }
     let rect = CGRect(x: 0, y: 0, width: w, height: h)
     guard let cg = sharedCIContext.createCGImage(img, from: rect, format: .RGBAf, colorSpace: colorSpace),
@@ -75,30 +68,17 @@ func renderPlanar(_ image: CIImage, colorSpace: CGColorSpace, scale: Double = 1)
 
 /// 是否带有 HDR 增益图（Apple 私有格式或 ISO 21496-1）
 func hasGainMap(_ url: URL) -> Bool {
-    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return false }
-    for t in [kCGImageAuxiliaryDataTypeHDRGainMap, kCGImageAuxiliaryDataTypeISOGainMap] {
-        if CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, t) != nil { return true }
-    }
-    return false
+    readMeta(url).hasGainMap
 }
 
 /// 原片 EXIF 里的曝光量 log2(曝光时间 × ISO / 光圈²)：同一场景下数值越大 = 手机把画面提得越亮。读不到返回 nil
 func exifExposureStops(_ url: URL) -> Double? {
-    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-          let pr = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any],
-          let ex = pr[kCGImagePropertyExifDictionary as String] as? [String: Any],
-          let t = ex[kCGImagePropertyExifExposureTime as String] as? Double, t > 0,
-          let iso = (ex[kCGImagePropertyExifISOSpeedRatings as String] as? [Int])?.first, iso > 0,
-          let f = ex[kCGImagePropertyExifFNumber as String] as? Double, f > 0 else { return nil }
-    return log2(t * Double(iso) / (f * f))
+    readMeta(url).exposureStops
 }
 
 /// EXIF 亮度值（BrightnessValue，APEX）：越大场景越亮，晴天户外约 10 以上
 func exifBrightness(_ url: URL) -> Double? {
-    guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-          let pr = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any],
-          let ex = pr[kCGImagePropertyExifDictionary as String] as? [String: Any] else { return nil }
-    return ex[kCGImagePropertyExifBrightnessValue as String] as? Double
+    readMeta(url).brightness
 }
 
 /// 分块渲染（每次 256 行）：body(y0, 行数, 交错 RGBA 指针, 宽) 处理每个分块。rgba 为临时区（按需扩容）
@@ -149,7 +129,7 @@ func renderInto(_ image: CIImage, colorSpace: CGColorSpace, scale: Double = 1, r
 
 func renderedSize(_ image: CIImage, scale: Double) -> (w: Int, h: Int) {
     let w = Int(image.extent.width.rounded()), h = Int(image.extent.height.rounded())
-    return scale < 0.999 ? (Int((Double(w) * scale).rounded(.down)), Int((Double(h) * scale).rounded(.down))) : (w, h)
+    return scale < 0.999 ? (Int((Double(w) * scale + 1e-9).rounded(.down)), Int((Double(h) * scale + 1e-9).rounded(.down))) : (w, h)
 }
 
 // MARK: - 元数据
@@ -158,6 +138,9 @@ struct SourceMeta {
     let properties: [String: Any]
     let focal35: Double?
     let date: Date?
+    let hasGainMap: Bool
+    let exposureStops: Double?
+    let brightness: Double?
     /// ImageIO 的源文件通道位深；不解码全尺寸图像，也不使用缩略图位深。
     var bitDepth: Int? {
         guard let depth = properties[kCGImagePropertyDepth as String] as? NSNumber,
@@ -169,7 +152,11 @@ struct SourceMeta {
 func readMeta(_ url: URL) -> SourceMeta {
     guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
           let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [String: Any] else {
-        return SourceMeta(properties: [:], focal35: nil, date: nil)
+        return SourceMeta(properties: [:], focal35: nil, date: nil, hasGainMap: false, exposureStops: nil, brightness: nil)
+    }
+    var gainMap = false
+    for t in [kCGImageAuxiliaryDataTypeHDRGainMap, kCGImageAuxiliaryDataTypeISOGainMap] {
+        if CGImageSourceCopyAuxiliaryDataInfoAtIndex(src, 0, t) != nil { gainMap = true; break }
     }
     let exif = props[kCGImagePropertyExifDictionary as String] as? [String: Any]
     var f35: Double?
@@ -181,7 +168,14 @@ func readMeta(_ url: URL) -> SourceMeta {
         f.dateFormat = "yyyy:MM:dd HH:mm:ss"
         date = f.date(from: s)
     }
-    return SourceMeta(properties: props, focal35: f35, date: date)
+    var stops: Double?
+    if let t = exif?[kCGImagePropertyExifExposureTime as String] as? Double, t > 0,
+       let iso = (exif?[kCGImagePropertyExifISOSpeedRatings as String] as? [Int])?.first, iso > 0,
+       let fn = exif?[kCGImagePropertyExifFNumber as String] as? Double, fn > 0 {
+        stops = log2(t * Double(iso) / (fn * fn))
+    }
+    let bv = exif?[kCGImagePropertyExifBrightnessValue as String] as? Double
+    return SourceMeta(properties: props, focal35: f35, date: date, hasGainMap: gainMap, exposureStops: stops, brightness: bv)
 }
 
 /// 生成输出元数据：沿用参考照片的 EXIF/GPS/TIFF/IPTC，更新尺寸与方向，
@@ -191,13 +185,12 @@ func outputProperties(from props: [String: Any], width: Int, height: Int) -> [St
     let keep = [kCGImagePropertyExifDictionary, kCGImagePropertyTIFFDictionary, kCGImagePropertyGPSDictionary,
                 kCGImagePropertyIPTCDictionary, kCGImagePropertyExifAuxDictionary] as [CFString]
     for k in keep { if let v = props[k as String] { out[k as String] = v } }
-    if var exif = out[kCGImagePropertyExifDictionary as String] as? [String: Any] {
-        exif[kCGImagePropertyExifPixelXDimension as String] = width
-        exif[kCGImagePropertyExifPixelYDimension as String] = height
-        exif.removeValue(forKey: kCGImagePropertyExifSubjectArea as String)
-        exif[kCGImagePropertyExifCompositeImage as String] = 2
-        out[kCGImagePropertyExifDictionary as String] = exif
-    }
+    var exif = out[kCGImagePropertyExifDictionary as String] as? [String: Any] ?? [:]
+    exif[kCGImagePropertyExifPixelXDimension as String] = width
+    exif[kCGImagePropertyExifPixelYDimension as String] = height
+    exif.removeValue(forKey: kCGImagePropertyExifSubjectArea as String)
+    exif[kCGImagePropertyExifCompositeImage as String] = 2
+    out[kCGImagePropertyExifDictionary as String] = exif
     if var tiff = out[kCGImagePropertyTIFFDictionary as String] as? [String: Any] {
         tiff[kCGImagePropertyTIFFOrientation as String] = 1
         out[kCGImagePropertyTIFFDictionary as String] = tiff
@@ -313,7 +306,7 @@ func writePanorama(base: CGImage, gainMap aux: [String: Any]?, properties: [Stri
     CGImageDestinationAddImage(dest, base, props as CFDictionary)
     if let aux { CGImageDestinationAddAuxiliaryDataInfo(dest, kCGImageAuxiliaryDataTypeISOGainMap, aux as CFDictionary) }
     guard CGImageDestinationFinalize(dest) else { throw StitchError.message(L10n.t("写入 \(format.rawValue) 失败", "Failed to write \(format.rawValue)")) }
-    exportCIContext.clearCaches()
+    if isCancelled() { throw CancellationError() }
     ensureVisible(staged)
     if fm.fileExists(atPath: url.path) { _ = try fm.replaceItemAt(url, withItemAt: staged) } else { try fm.moveItem(at: staged, to: url) }
 }

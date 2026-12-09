@@ -199,32 +199,32 @@ func guidedMatch(_ a: FeatureSet, _ b: FeatureSet, radius: Double, minSim: Float
         let p = b.pts[j]
         grid[key(Int(floor(p.x / cell)), Int(floor(p.y / cell))), default: []].append(j)
     }
-    func sim(_ i: Int, _ j: Int) -> Float {
-        var s: Float = 0
-        a.desc.withUnsafeBufferPointer { ap in b.desc.withUnsafeBufferPointer { bp in
-            let x = ap.baseAddress! + i * descDim, y = bp.baseAddress! + j * descDim
-            for t in 0..<descDim { s += x[t] * y[t] }
-        } }
-        return s
-    }
     var best = [Int](repeating: -1, count: a.count)
     var bestS = [Float](repeating: -2, count: a.count)
     var colBest = [Int](repeating: -1, count: nb)
     var colBestS = [Float](repeating: -2, count: nb)
     var candidates = 0
     let r2 = radius * radius
-    for i in 0..<a.count {
-        guard let q = predict(a.pts[i]) else { continue }
-        candidates += 1
-        let gx = Int(floor(q.x / cell)), gy = Int(floor(q.y / cell))
-        for yy in (gy - 1)...(gy + 1) { for xx in (gx - 1)...(gx + 1) {
-            guard let list = grid[key(xx, yy)] else { continue }
-            for j in list where simd_length_squared(b.pts[j] - q) < r2 {
-                let s = sim(i, j)
-                if s > bestS[i] { bestS[i] = s; best[i] = j }
-                if s > colBestS[j] { colBestS[j] = s; colBest[j] = i }
+    a.desc.withUnsafeBufferPointer { ap in
+        b.desc.withUnsafeBufferPointer { bp in
+            let A = ap.baseAddress!, B = bp.baseAddress!
+            for i in 0..<a.count {
+                guard let q = predict(a.pts[i]) else { continue }
+                candidates += 1
+                let gx = Int(floor(q.x / cell)), gy = Int(floor(q.y / cell))
+                let xi = A + i * descDim
+                for yy in (gy - 1)...(gy + 1) { for xx in (gx - 1)...(gx + 1) {
+                    guard let list = grid[key(xx, yy)] else { continue }
+                    for j in list where simd_length_squared(b.pts[j] - q) < r2 {
+                        let yj = B + j * descDim
+                        var s: Float = 0
+                        for t in 0..<descDim { s += xi[t] * yj[t] }
+                        if s > bestS[i] { bestS[i] = s; best[i] = j }
+                        if s > colBestS[j] { colBestS[j] = s; colBest[j] = i }
+                    }
+                } }
             }
-        } }
+        }
     }
     var m: [(Int, Int)] = []
     for i in 0..<a.count where best[i] >= 0 && bestS[i] > minSim && colBest[best[i]] == i { m.append((i, best[i])) }

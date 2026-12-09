@@ -1,10 +1,11 @@
 import Foundation
 import simd
 
-/// 半分辨率的接缝归属图：每个像素属于哪张图（255 = 无图像）
+/// 半分辨率的接缝归属图：每个像素属于哪张图（65535 = 无图像）
 struct SeamLabels {
+    static let empty: UInt16 = .max
     let w: Int, h: Int
-    var labels: [UInt8]
+    var labels: [UInt16]
 }
 
 /// 内容感知接缝。
@@ -18,7 +19,7 @@ func findSeams(maps: [WarpMap], boxes: [IRect], canvas: IRect, proj: Projection,
                pre: PreXform? = nil, progress: ((Double) -> Void)? = nil) -> SeamLabels {
     let n = maps.count
     let w2 = (canvas.w + 1) / 2, h2 = (canvas.h + 1) / 2
-    var labels = [UInt8](repeating: 255, count: w2 * h2)
+    var labels = [UInt16](repeating: SeamLabels.empty, count: w2 * h2)
 
     // 半分辨率像素中心对应的世界方向
     @inline(__always) func dir(_ hx: Int, _ hy: Int) -> Vec3 {
@@ -37,25 +38,27 @@ func findSeams(maps: [WarpMap], boxes: [IRect], canvas: IRect, proj: Projection,
         parallelFor(h2) { hy in
             for hx in 0..<w2 {
                 let d = dir(hx, hy)
-                var best = 255, bw = -1.0
+                var best = SeamLabels.empty, bw = -1.0
                 for i in 0..<n where inBox(i, hx, hy) {
                     guard let p = maps[i].project(d) else { continue }
                     let wgt = maps[i].weight(p)
-                    if wgt > bw { bw = wgt; best = i }
+                    if wgt > bw { bw = wgt; best = UInt16(i) }
                 }
-                L[hy * w2 + hx] = UInt8(best)
+                L[hy * w2 + hx] = best
             }
         }
     }
 
     // 曝光统一、局部位移之后的亮度（编码域）；无效返回 nil
     func luma(_ i: Int, _ hx: Int, _ hy: Int) -> Float? {
-        var d = dir(hx, hy)
+        let X = Double(canvas.x0) + 2 * Double(hx) + 0.5, Y = Double(canvas.y0) + 2 * Double(hy) + 0.5
+        var sx = X, sy = Y
         if i < shifts.count, let sf = shifts[i] {
-            let X = Double(canvas.x0) + 2 * Double(hx) + 0.5, Y = Double(canvas.y0) + 2 * Double(hy) + 0.5
             let (ddx, ddy) = sf.at(X, Y)
-            if ddx != 0 || ddy != 0 { d = proj.inverse((X + Double(ddx)) / s, (Y + Double(ddy)) / s) }
+            sx += Double(ddx); sy += Double(ddy)
         }
+        let q = pre?.inverse(sx, sy) ?? Vec2(sx, sy)
+        let d = proj.inverse(q.x / s, q.y / s)
         guard let p = maps[i].project(d), p.x >= 2, p.y >= 2,
               p.x <= Double(grays[i].w - 3), p.y <= Double(grays[i].h - 3) else { return nil }
         var v = grays[i].px.withUnsafeBufferPointer { sampleBilinear16($0.baseAddress!, grays[i].w, grays[i].h, p.x, p.y) }
@@ -71,16 +74,16 @@ func findSeams(maps: [WarpMap], boxes: [IRect], canvas: IRect, proj: Projection,
     for hy in 0..<h2 {
         for hx in 0..<w2 {
             let a = labels[hy * w2 + hx]
-            if a == 255 { continue }
-            if hx + 1 < w2 { let b = labels[hy * w2 + hx + 1]; if b != 255 && b != a { horiz[Int(min(a, b)) * 256 + Int(max(a, b)), default: 0] += 1 } }
-            if hy + 1 < h2 { let b = labels[(hy + 1) * w2 + hx]; if b != 255 && b != a { vert[Int(min(a, b)) * 256 + Int(max(a, b)), default: 0] += 1 } }
+            if a == SeamLabels.empty { continue }
+            if hx + 1 < w2 { let b = labels[hy * w2 + hx + 1]; if b != SeamLabels.empty && b != a { horiz[(Int(min(a, b)) << 16) | Int(max(a, b)), default: 0] += 1 } }
+            if hy + 1 < h2 { let b = labels[(hy + 1) * w2 + hx]; if b != SeamLabels.empty && b != a { vert[(Int(min(a, b)) << 16) | Int(max(a, b)), default: 0] += 1 } }
         }
     }
     let pairs = Set(horiz.keys).union(vert.keys).sorted()
 
     for (n, key) in pairs.enumerated() {
         progress?(Double(n) / Double(pairs.count))
-        let i = UInt8(key / 256), j = UInt8(key % 256)
+        let i = UInt16(key >> 16), j = UInt16(key & 0xFFFF)
         let vertical = (horiz[key] ?? 0) >= (vert[key] ?? 0)   // 接缝竖直：沿行推进，在列方向搜索
         // 统一成 (a: 沿接缝方向, b: 跨接缝方向) 的坐标
         let A = vertical ? h2 : w2, B = vertical ? w2 : h2
@@ -89,7 +92,7 @@ func findSeams(maps: [WarpMap], boxes: [IRect], canvas: IRect, proj: Projection,
 
         // 每一行（沿接缝方向）中 i/j 交界的位置
         var cross = [Int](repeating: -1, count: A)
-        var firstSide = [UInt8: Int]()
+        var firstSide = [UInt16: Int]()
         for a in 0..<A {
             for b in 0..<(B - 1) {
                 let p = labels[idx(a, b)], q = labels[idx(a, b + 1)]

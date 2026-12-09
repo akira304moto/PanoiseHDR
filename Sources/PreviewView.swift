@@ -1028,7 +1028,7 @@ struct StraightenDial: View {
     /// 尺与手柄上各挂一份（手柄是按钮，可能先接管鼠标）；两份算出的角度相同，重复触发无副作用。
     private func drag(width w: CGFloat) -> some Gesture {
         let range = AppModel.maxAngle
-        return DragGesture(minimumDistance: 0, coordinateSpace: .global)
+        return DragGesture(minimumDistance: 2, coordinateSpace: .global)
             .onChanged { v in
                 if !pre { model.cancelAngleAnimation() }
                 if model.angleDragBase == nil { model.angleDragBase = angle; model.beginUndo() }
@@ -1077,8 +1077,11 @@ struct StraightenDial: View {
             .contentShape(Rectangle())
             .simultaneousGesture(drag(width: w))
             // 双击刻度尺任意位置回到 0°
-            .simultaneousGesture(
-                TapGesture(count: 2).onEnded { resetAngle() }
+            .highPriorityGesture(
+                TapGesture(count: 2).onEnded {
+                    model.angleDragBase = nil
+                    resetAngle()
+                }
             )
         }
         .frame(width: trackWidth + Self.knobWidth, height: 38)

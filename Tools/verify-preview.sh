@@ -9,6 +9,6 @@ sources=()
 for source in Sources/*.swift; do
   if [[ "$source" != "Sources/App.swift" ]]; then sources+=("$source"); fi
 done
-swiftc -O -swift-version 5 -parse-as-library "${sources[@]}" \
+swiftc -O -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos15.0" "${sources[@]}" \
   "$VERIFY_DIR/App.swift" Tools/VerifyPreview.swift -o "$VERIFY_DIR/verify-preview"
 "$VERIFY_DIR/verify-preview"

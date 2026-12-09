@@ -229,7 +229,7 @@ swift Tools/MakeIcon.swift Resources/AppIcon.icns
 
 * **大块内存即时回收**：`Info.plist` 通过 `LSEnvironment` 配置 `MallocLargeCache=0`，防止系统分配器在全分辨率合成后将释放的数 GB 图像平面与金字塔缓存常驻进程内存（`build.sh` 会自动执行 `lsregister -f` 刷新该配置）。
 
-* **强制 CPU 路径校验**：设置环境变量 `PANO_NOGPU=1` 启动应用可跳过 Metal GPU 强制走 CPU 路径，用于逐像素核对两条路径的一致性。
+* **强制 CPU 路径与调试开关**：设置环境变量 `PANO_NOGPU=1` 启动应用可跳过 Metal GPU 强制走 CPU 路径，用于逐像素核对两条路径的一致性；设置 `PANO_NOFLOW=1` 可跳过局部视差光流，同时完整保留渲染前的旋转与地平线校正几何。
 
 ## 拍摄建议
 
@@ -249,7 +249,7 @@ swift Tools/MakeIcon.swift Resources/AppIcon.icns
 PanoiseHDR/
 ├── build.sh                  # 编译（支持 UNIVERSAL=1）、签名与 lsregister 登记脚本
 ├── Info.plist                # 应用配置（macOS 15.0+、en/zh-Hans、MallocLargeCache=0、文件关联）
-├── README.md                 # 中文英文项目说明与算法文档
+├── README.md                 # 英文项目说明与算法文档
 ├── README_ZH.md              # 中文项目说明与算法文档
 ├── TUNING.md                 # 用例调优与验证记录
 ├── Resources/
