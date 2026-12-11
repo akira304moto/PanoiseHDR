@@ -69,6 +69,7 @@ final class GPUResampler {
             pipeline = try pso("resample")
             pyrDownP = try pso("pyrDownK"); pyrUpAccumP = try pso("pyrUpAccumK")
         } catch {
+            fputs("GPUResampler: Metal shader init failed: \(error)\n", stderr)
             return nil
         }
         device = d; queue = q; dummyFloatBuf = dummy
@@ -147,7 +148,7 @@ final class GPUResampler {
     }
 
     // 世界方向 -> 源图像素；越界返回 false
-    static bool project(constant Warp &m, float3 d, thread float2 &p) {
+    static bool project(Warp m, float3 d, thread float2 &p) {
         float3 c = float3(dot(m.rt0, d), dot(m.rt1, d), dot(m.rt2, d));
         if (c.z <= 1e-9) return false;
         float x = m.fx * c.x / c.z + m.cx, y = m.fy * c.y / c.z + m.cy;
@@ -156,7 +157,7 @@ final class GPUResampler {
         return true;
     }
 
-    static float weightOf(constant Warp &m, float2 p) {
+    static float weightOf(Warp m, float2 p) {
         float dx = min(p.x + 0.5, float(m.w) - 0.5 - p.x) / float(m.w);
         float dy = min(p.y + 0.5, float(m.h) - 0.5 - p.y) / float(m.h);
         return max(dx, 0.0) * max(dy, 0.0);
