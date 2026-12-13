@@ -30,7 +30,7 @@ swift Tools/MakeIcon.swift Resources/AppIcon.icns
 ### 1. Import & Stitch
 
 1. Drag photos or a folder of photos into the main window (or onto the Dock icon, or click **+** in the toolbar).
-2. In the left sidebar, choose the projection (Auto / Planar / Cylindrical / Spherical), output resolution, and processing options (Pre-Render Adjustment, Exposure Recovery, Deband), then click **Stitch Panorama** or press `Return`. Exposure and color differences between frames are always matched automatically.
+2. In the left sidebar, choose the projection (Auto / Planar / Cylindrical / Spherical), output resolution, processing options (Pre-Render Adjustment, Exposure Recovery, Deband), and **Performance → Power Saving** (off by default; runs stitching and export at background QoS primarily on Apple Silicon Efficiency Cores to reduce heat and power draw), then click **Stitch Panorama** or press `Return`. Exposure and color differences between frames are always matched automatically.
 3. While stitching, the action button switches to **Stop Stitching**.
 
 ### 2. Pre-Render Adjustment (On by Default)
@@ -131,9 +131,9 @@ Handles residual handheld foreground/background parallax that a single rotation 
 * Initializes pixel ownership by distance to valid image borders, then searches minimum-cost seams inside overlap corridors via **dynamic programming** (allowing multi-pixel horizontal steps to route around treetops and combining fine detail with `16 / 64` px regional differences to avoid moving waves or pedestrians).
 * Applies two-pass box-blur feathering (~`10 px` radius scaled with output, ~`20 px` transition) to seam masks before blending to prevent hard cuts across fine water ripples.
 
-### 7. GPU Multi-Band Blending & Debanding (`Render.swift` / `GPU.swift` / `Deband.swift`)
+### 7. GPU Multi-Band Blending & Debanding (`Render.swift` / `GPU.swift` / `GPUExtra.swift` / `Deband.swift`)
 
-* **Metal GPU Acceleration**: Per-pixel inverse projection, parallax shift, bicubic resampling, exposure gains, seam lookup, and **up to 11-level Laplacian pyramid blending** run in Metal compute shaders, blending 3 SDR channels and 1 log2 HDR/SDR ratio channel simultaneously using zero-copy shared CPU/GPU memory. Falls back to an identical CPU path if no GPU is available.
+* **Metal GPU Acceleration**: Per-pixel inverse projection, parallax shift, bicubic resampling, exposure gains, seam lookup, **up to 11-level Laplacian pyramid blending & reconstruction**, pyramid Lucas–Kanade dense optical flow, vertical Gaussian blur, hole filling, seam mask feathering, per-tile HDR/SDR ratio computation, and final result packing run in Metal compute shaders using zero-copy shared CPU/GPU memory. Falls back to an identical CPU path if no GPU is available.
 * **Optional Flat-Area Debanding (`Deband.swift`, off by default)**: Classifies flat sky (`≤ 0.3` levels) vs. textured areas (`≥ 0.45` levels) in `4×4` blocks, applies 3-pass normalized box blur exclusively on flat blocks (equivalent `σ ≈ 48 px`), and replaces only eroded flat neighborhoods within `≤ 2` levels of the local mean. When Bit Depth is set to Auto with Deband enabled, HEIC automatically exports in **10-bit**.
 
 ### 8. Crop Solver & HDR Export (`CropSolver.swift` / `ImageIO.swift` / `Result.swift`)
@@ -161,6 +161,7 @@ The quality slider is calibrated to JPEG (default 80%). HEIC maps to perceptuall
 
 ## Memory Control & Debug Variables
 
+* **Streaming Decode & Low Peak Memory**: Source frames are decoded in tiles (`renderTiles`) to build full-resolution grayscale and downsampled RGB without allocating full-frame planar buffers. `StitchResult` stores a single half-float `log2` HDR/SDR ratio channel instead of 3 linear HDR planes (reconstructing HDR on demand for preview and gain-map export). Intermediate seam/flow/coverage buffers are released as soon as consumed, per-plane memory is reclaimed via `madvise(MADV_FREE)`, and CoreImage/Metal dispatches are wrapped in `autoreleasepool`.
 * **Immediate Large-Buffer Reclamation**: `Info.plist` sets `MallocLargeCache=0` via `LSEnvironment` so multi-GB image planes and pyramids are returned to macOS immediately after stitching (`build.sh` runs `lsregister -f` to refresh Launch Services).
 * **Force CPU Path**: Launch with `PANO_NOGPU=1` to bypass Metal GPU and verify bit-level agreement with the CPU path. `PANO_NOFLOW=1` skips local parallax optical flow while preserving pre-render rotation and horizon geometry.
 
@@ -201,6 +202,7 @@ PanoiseHDR/
 │   ├── Seams.swift           # Dynamic-programming seam optimization & mask feathering
 │   ├── Render.swift          # Multi-band Laplacian pyramid blending & CPU path
 │   ├── GPU.swift             # Metal compute shaders (resampling, exposure & pyramid blend)
+│   ├── GPUExtra.swift        # Extended Metal shaders (optical flow, hole fill, feather, reconstruct & pack)
 │   ├── Deband.swift          # Flat-area debanding algorithm
 │   ├── CropSolver.swift      # Histogram-stack optimal crop solver, locks & rotation mapping
 │   ├── Stitcher.swift        # End-to-end stitching pipeline & options

@@ -89,39 +89,41 @@ final class GPUResampler {
              src: MTLBuffer, patch: MTLBuffer, valid: MTLBuffer, seam: MTLBuffer,
              labelsBuf: MTLBuffer, shift: DisplacementField?, gain: [Float],
              preLutBuf: MTLBuffer, canvasGainsBuf: MTLBuffer) -> Bool {
-        var p = params, s = sample, g = geom
-        let oth = others.isEmpty ? [GPUWarp(WarpMap.dummy, index: -1)] : others
-        var sh: [Float] = [0, 0]
-        if let shift { sh = [Float](repeating: 0, count: 2 * shift.dx.count); for k in 0..<shift.dx.count { sh[2 * k] = shift.dx[k]; sh[2 * k + 1] = shift.dy[k] } }
-        let gn = gain.isEmpty ? [Float](repeating: 0, count: 1) : gain
-        guard let ob = oth.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }),
-              let shb = device.makeBuffer(bytes: sh, length: sh.count * 4, options: .storageModeShared),
-              let gb = device.makeBuffer(bytes: gn, length: gn.count * 4, options: .storageModeShared),
-              let cb = queue.makeCommandBuffer(),
-              let enc = cb.makeComputeCommandEncoder() else { return false }
-        var ended = false
-        defer { if !ended { enc.endEncoding() } }
-        enc.setComputePipelineState(pipeline)
-        enc.setBytes(&p, length: MemoryLayout<GPUResampleParams>.stride, index: 0)
-        enc.setBytes(&s, length: MemoryLayout<GPUWarp>.stride, index: 1)
-        enc.setBytes(&g, length: MemoryLayout<GPUWarp>.stride, index: 2)
-        enc.setBuffer(ob, offset: 0, index: 3)
-        enc.setBuffer(src, offset: 0, index: 4)
-        enc.setBuffer(patch, offset: 0, index: 5)
-        enc.setBuffer(valid, offset: 0, index: 6)
-        enc.setBuffer(seam, offset: 0, index: 7)
-        enc.setBuffer(labelsBuf, offset: 0, index: 8)
-        enc.setBuffer(shb, offset: 0, index: 9)
-        enc.setBuffer(gb, offset: 0, index: 10)
-        enc.setBuffer(preLutBuf, offset: 0, index: 11)
-        enc.setBuffer(canvasGainsBuf, offset: 0, index: 12)
-        let tg = MTLSize(width: 16, height: 16, depth: 1)
-        enc.dispatchThreads(MTLSize(width: Int(p.rw), height: Int(p.rh), depth: 1), threadsPerThreadgroup: tg)
-        enc.endEncoding()
-        ended = true
-        cb.commit()
-        cb.waitUntilCompleted()
-        return cb.status == .completed
+        autoreleasepool {
+            var p = params, s = sample, g = geom
+            let oth = others.isEmpty ? [GPUWarp(WarpMap.dummy, index: -1)] : others
+            var sh: [Float] = [0, 0]
+            if let shift { sh = [Float](repeating: 0, count: 2 * shift.dx.count); for k in 0..<shift.dx.count { sh[2 * k] = shift.dx[k]; sh[2 * k + 1] = shift.dy[k] } }
+            let gn = gain.isEmpty ? [Float](repeating: 0, count: 1) : gain
+            guard let ob = oth.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }),
+                  let shb = device.makeBuffer(bytes: sh, length: sh.count * 4, options: .storageModeShared),
+                  let gb = device.makeBuffer(bytes: gn, length: gn.count * 4, options: .storageModeShared),
+                  let cb = queue.makeCommandBuffer(),
+                  let enc = cb.makeComputeCommandEncoder() else { return false }
+            var ended = false
+            defer { if !ended { enc.endEncoding() } }
+            enc.setComputePipelineState(pipeline)
+            enc.setBytes(&p, length: MemoryLayout<GPUResampleParams>.stride, index: 0)
+            enc.setBytes(&s, length: MemoryLayout<GPUWarp>.stride, index: 1)
+            enc.setBytes(&g, length: MemoryLayout<GPUWarp>.stride, index: 2)
+            enc.setBuffer(ob, offset: 0, index: 3)
+            enc.setBuffer(src, offset: 0, index: 4)
+            enc.setBuffer(patch, offset: 0, index: 5)
+            enc.setBuffer(valid, offset: 0, index: 6)
+            enc.setBuffer(seam, offset: 0, index: 7)
+            enc.setBuffer(labelsBuf, offset: 0, index: 8)
+            enc.setBuffer(shb, offset: 0, index: 9)
+            enc.setBuffer(gb, offset: 0, index: 10)
+            enc.setBuffer(preLutBuf, offset: 0, index: 11)
+            enc.setBuffer(canvasGainsBuf, offset: 0, index: 12)
+            let tg = MTLSize(width: 16, height: 16, depth: 1)
+            enc.dispatchThreads(MTLSize(width: Int(p.rw), height: Int(p.rh), depth: 1), threadsPerThreadgroup: tg)
+            enc.endEncoding()
+            ended = true
+            cb.commit()
+            cb.waitUntilCompleted()
+            return cb.status == .completed
+        }
     }
 
     private static let source = """

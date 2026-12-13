@@ -15,6 +15,8 @@ struct StitchOptions {
     /// 曝光复原的高光保留：光源（灯、LED 楼面）与反射面（被照亮的墙、屋顶）退回压暗量的比例，界面滑块可调
     var lightStrength: Float = highlightStrength
     var surfaceStrength: Float = protectNonEmissive
+    /// 节能模式：后台预读队列与任务使用 background QoS，优先调度到能效核心
+    var ecoMode = false
 }
 
 /// 累计「等用户操作」的时间（确认弱连接、渲染前拼接校正）：耗时统计与日志时间戳都要扣掉它
@@ -69,55 +71,70 @@ final class Stitcher {
     private func log(_ s: String, _ p: Double = -1) { report(s, p) }
 
 
-    /// 读取一张照片：解码、全分辨率灰度、低分辨率灰度与线性 RGB、特征点
+    /// 读取一张照片：分块流式解码、全分辨率灰度、低分辨率灰度与线性 RGB、特征点
     private func loadFrame(_ url: URL) throws -> Frame {
         let meta = readMeta(url)
-        let sdr = try renderPlanar(try loadCIImage(url, hdr: false), colorSpace: displayP3)
-        let w = sdr.w, h = sdr.h
+        let sdrImg = try loadCIImage(url, hdr: false)
+        let (w, h) = renderedSize(sdrImg, scale: 1)
         let diag = sqrt(Double(w * w + h * h))
         let f35 = meta.focal35 ?? 26
         let f = f35 / 43.2666 * diag
 
-        // 全分辨率灰度 + 低分辨率灰度/线性亮度
+        // 全分辨率灰度 + 低分辨率灰度/线性亮度（分块流式渲染，避免分配整张 CGImage 与 3 平面 Float32）
         let pl = w * h
-        var g16 = [UInt16](repeating: 0, count: pl)
+        var g16 = [UInt16](unsafeUninitializedCapacity: pl) { _, count in count = pl }
         let k = max(1, Int(ceil(Double(max(w, h)) / 1600)))
         let lw = w / k, lh = h / k
         var lowGray = [Float](repeating: 0, count: lw * lh)
         var lowRGB = [Float](repeating: 0, count: lw * lh * 3)
-        sdr.data.withUnsafeBufferPointer { sp in
-            let s = sp.baseAddress!
-            g16.withUnsafeMutableBufferPointer { gp in
-                let g = gp.baseAddress!
-                parallelFor(h) { y in
-                    for x in 0..<w {
-                        let i = y * w + x
-                        let v = lumaR * s[i] + lumaG * s[pl + i] + lumaB * s[2 * pl + i]
-                        g[i] = UInt16(min(max(v, 0), 1) * 65535 + 0.5)
-                    }
-                }
-            }
+        let inv = 1 / Float(k * k)
+        let lpl = lw * lh
+        var rgba: [Float] = []
+        g16.withUnsafeMutableBufferPointer { gp in
+            let g = gp.baseAddress!
             lowGray.withUnsafeMutableBufferPointer { lgp in
                 lowRGB.withUnsafeMutableBufferPointer { llp in
                     let lg = lgp.baseAddress!, ll = llp.baseAddress!
-                    let inv = 1 / Float(k * k)
-                    parallelFor(lh) { y in
-                        for x in 0..<lw {
-                            var a: Float = 0, lr: Float = 0, lgn: Float = 0, lb: Float = 0
-                            for dy in 0..<k { for dx in 0..<k {
-                                let i = (y * k + dy) * w + x * k + dx
-                                let r = s[i], gg = s[pl + i], bb = s[2 * pl + i]
-                                a += lumaR * r + lumaG * gg + lumaB * bb
-                                lr += tfDecode(r); lgn += tfDecode(gg); lb += tfDecode(bb)
-                            } }
-                            let o = y * lw + x, lpl = lw * lh
-                            lg[o] = a * inv
-                            ll[o] = lr * inv; ll[lpl + o] = lgn * inv; ll[2 * lpl + o] = lb * inv
+                    _ = renderTiles(sdrImg, colorSpace: displayP3, scale: 1, rgba: &rgba) { y0, th, R, rw in
+                        guard rw == w else { return }
+                        parallelFor(th) { ty in
+                            let y = y0 + ty
+                            let row = R + ty * w * 4
+                            let dst = g + y * w
+                            for x in 0..<w {
+                                let v = lumaR * row[4 * x] + lumaG * row[4 * x + 1] + lumaB * row[4 * x + 2]
+                                dst[x] = UInt16(min(max(v, 0), 1) * 65535 + 0.5)
+                            }
+                        }
+                        let ly0 = y0 / k
+                        let ly1 = min(lh, (y0 + th + k - 1) / k)
+                        if ly0 < ly1 {
+                            parallelFor(ly1 - ly0) { li in
+                                let ly = ly0 + li
+                                let sy0 = max(ly * k, y0)
+                                let sy1 = min((ly + 1) * k, y0 + th)
+                                for x in 0..<lw {
+                                    var a: Float = 0, lr: Float = 0, lgn: Float = 0, lb: Float = 0
+                                    for sy in sy0..<sy1 {
+                                        let row = R + (sy - y0) * w * 4
+                                        for dx in 0..<k {
+                                            let q = row + (x * k + dx) * 4
+                                            let r = q[0], gg = q[1], bb = q[2]
+                                            a += lumaR * r + lumaG * gg + lumaB * bb
+                                            lr += tfDecode(r); lgn += tfDecode(gg); lb += tfDecode(bb)
+                                        }
+                                    }
+                                    let o = ly * lw + x
+                                    lg[o] += a * inv
+                                    ll[o] += lr * inv; ll[lpl + o] += lgn * inv; ll[2 * lpl + o] += lb * inv
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+        rgba = []
         let feats = detectFeatures(gray: lowGray, w: lw, h: lh, focalLo: f / Double(k), k: k)
 
         // 低分辨率 HDR/SDR 亮度比：各张 iPhone 照片的增益图强弱不一，用于在重叠处统一 HDR 强度
@@ -683,7 +700,7 @@ final class Stitcher {
         // 内容感知接缝：避开海浪等在两次拍摄间移动的内容
         try checkCancel()
         log(L10n.t("计算接缝", "Computing seams"), 0.52)
-        var seams = findSeams(maps: maps, boxes: boxes, canvas: canvas, proj: proj, scale: s,
+        var seams: SeamLabels? = findSeams(maps: maps, boxes: boxes, canvas: canvas, proj: proj, scale: s,
                               grays: frames.map(\.gray), fields: frames.map(\.gainField), shifts: fields, pre: preX,
                               progress: { f in self.log("", 0.52 + 0.07 * f) })
         // 接缝窄带内的精细对齐：消除接缝处细长结构（护栏、电线）的错台，然后按新的位移重算接缝
@@ -691,7 +708,7 @@ final class Stitcher {
         log(L10n.t("接缝处精细对齐", "Refining alignment near seams"), 0.59)
         if ProcessInfo.processInfo.environment["PANO_NOREFINE"] == nil && ProcessInfo.processInfo.environment["PANO_NOFLOW"] == nil {
         refineFieldsAtSeams(maps: maps, canvas: canvas, proj: proj, scale: s, grays: frames.map(\.gray),
-                            gains: frames.map(\.gainField), fields: &fields, seams: seams, step: flowStep, pre: preX,
+                            gains: frames.map(\.gainField), fields: &fields, seams: seams!, step: flowStep, pre: preX,
                             progress: { f in self.log("", 0.59 + 0.07 * f) })
         }
         try checkCancel()
@@ -740,6 +757,8 @@ final class Stitcher {
                     let rField = f.ratioField
                     if renderedSize(hdrImg, scale: renderScale) == (w, h) {
                         renderTiles(hdrImg, colorSpace: linearP3, scale: renderScale, rgba: &bufs.rgba) { y0, th, R, w in
+                            if let g = GPUExtra.shared, let sb = buf.mtl,
+                               g.hdrRatioTile(sdrBuf: sb, hdrRgba: R, rField: rField, w: w, h: h, y0: y0, th: th, hdrEps: hdrEps) { return }
                             parallelFor(th) { ty in
                                 let row = R + ty * w * 4, o = (y0 + ty) * w
                                 for x in 0..<w {
@@ -763,7 +782,7 @@ final class Stitcher {
         }
         // 后台预读下一张，与当前图的融合并行
         final class Slot { var value: Result<Source, Error>? }
-        let slot = Slot(), group = DispatchGroup(), prefetchQ = DispatchQueue(label: "prefetch", qos: .userInitiated, autoreleaseFrequency: .workItem)
+        let slot = Slot(), group = DispatchGroup(), prefetchQ = DispatchQueue(label: "prefetch", qos: opt.ecoMode ? .background : .userInitiated, autoreleaseFrequency: .workItem)
         func prefetch(_ i: Int) {
             group.enter()
             prefetchQ.async {
@@ -795,7 +814,7 @@ final class Stitcher {
         var preLutBuf: MTLBuffer? = nil
         var canvasGainsBuf: MTLBuffer? = nil
         if let gpu {
-            labelsBuf = seams.labels.withUnsafeBytes { gpu.buffer(bytes: $0.baseAddress!, length: $0.count) }
+            labelsBuf = seams!.labels.withUnsafeBytes { gpu.buffer(bytes: $0.baseAddress!, length: $0.count) }
             if let preX {
                 preLutBuf = preX.lutFloat.withUnsafeBytes { gpu.buffer(bytes: $0.baseAddress!, length: $0.count) }
             } else {
@@ -823,6 +842,7 @@ final class Stitcher {
 
             let r = regions[i]
             if r.isEmpty { continue }
+            autoreleasepool {
             let f = frames[i]
             let shift = fields[i]
             let sm = WarpMap(cam: f.cam, proj: proj, scale: s,
@@ -834,7 +854,7 @@ final class Stitcher {
             let otherIdx = overlaps[i]
             var otherPos = [Int](repeating: -1, count: frames.count)   // 图像编号 -> others 中的下标
             for (k, j) in otherIdx.enumerated() { otherPos[j] = k }
-            let SL = seams.labels, sw2 = seams.w
+            let SL = seams!.labels, sw2 = seams!.w
             let rw = r.w, rh = r.h, pl = rw * rh
             let field = f.gainField
             let sw = src.w, sh = src.h, spl = src.plane
@@ -960,67 +980,90 @@ final class Stitcher {
                     }
                 }
             }
-            fillHolesInPlace(P, channels: nc, valid: V, w: rw, h: rh)
-            if featherR > 0 { featherSeamMask(MS, valid: V, w: rw, h: rh, radius: featherR) }
+            if !(patchBuf?.mtl != nil && validBuf?.mtl != nil &&
+                 GPUExtra.shared?.fillHoles(data: patchBuf!.mtl!, channels: nc, valid: validBuf!.mtl!, w: rw, h: rh) == true) {
+                fillHolesInPlace(P, channels: nc, valid: V, w: rw, h: rh)
+            }
+            if featherR > 0 {
+                if !(seamBuf?.mtl != nil && validBuf?.mtl != nil &&
+                     GPUExtra.shared?.featherSeamMask(mask: seamBuf!.mtl!, valid: validBuf!.mtl!, w: rw, h: rh, radius: featherR) == true) {
+                    featherSeamMask(MS, valid: V, w: rw, h: rh, radius: featherR)
+                }
+            }
             blender.feed(data: patchBuf!, mask: seamBuf!, rect: r)
+            }
         }
         if gpuUsed { log(L10n.t("  重采样：GPU（Metal）", "  Resampling: GPU (Metal)")) }
         patchBuf = nil; validBuf = nil; seamBuf = nil
         bufs.free = []; bufs.rgba = []   // 释放预读缓冲
+        labelsBuf = nil; preLutBuf = nil; canvasGainsBuf = nil
+        seams = nil; fields = []; gC = []; gA = []; gX = []
         try checkCancel()
         log(L10n.t("金字塔重建", "Reconstructing pyramid"), 0.89)
-        var blended: (SharedFloats, SharedFloats)? = blender.result()
-        let R = UnsafePointer(blended!.0.ptr), C = UnsafePointer(blended!.1.ptr)
+        let blendedPair = blender.result()
+        var blendedImg: SharedFloats? = blendedPair.0
+        var blendedCover: SharedFloats? = blendedPair.1
 
         let opl = outW * outH, cpl = W * H
         if opt.deband {
             // 原片（8 位 JPEG/HEIC）的量化台阶在大面积天空中形成色带；在浮点结果上抹平（见 Deband.swift）
             log(L10n.t("消除色彩断层", "Debanding flat areas"), 0.92)
-            debandPlanes(blended!.0.ptr, planeStride: cpl, w: W, h: H, coverage: C, scale: opt.scale)
+            debandPlanes(blendedImg!.ptr, planeStride: cpl, w: W, h: H, coverage: UnsafePointer(blendedCover!.ptr), scale: opt.scale)
         }
 
-        // SDR 转 16 位；HDR 回到线性并保证不暗于 SDR（增益图只提升高光），以半精度存储
+        // 先生成掩码并立刻释放覆盖率缓冲，再逐通道打包 SDR（16 位）与单通道 HDR 亮度比（半精度 log2），每打包完一个平面即 madvise(MADV_FREE)
         try checkCancel()
         log(L10n.t("整理结果", "Preparing result"), 0.94)
-        var mask = [UInt8](repeating: 0, count: opl)
-        var sdr = [[UInt16]](repeating: [UInt16](repeating: 0, count: opl), count: 3)
-        var hdrPlanes = hasHDR ? [[UInt16]](repeating: [UInt16](repeating: 0, count: opl), count: 3) : []
-        mask.withUnsafeMutableBufferPointer { mp in
-            let M = mp.baseAddress!
-            parallelFor(outH) { y in
-                for x in 0..<outW where C[y * W + x] > 0 { M[y * outW + x] = 255 }
+        var mask = [UInt8](unsafeUninitializedCapacity: opl) { _, count in count = opl }
+        do {
+            let C = UnsafePointer(blendedCover!.ptr)
+            mask.withUnsafeMutableBufferPointer { mp in
+                let M = mp.baseAddress!
+                parallelFor(outH) { y in
+                    for x in 0..<outW { M[y * outW + x] = C[y * W + x] > 0 ? 255 : 0 }
+                }
             }
+        }
+        blendedCover = nil
+
+        var sdr: [[UInt16]] = []
+        var hdrRatio: [UInt16]? = nil
+        if let g = GPUExtra.shared, let bm = blendedImg!.mtl,
+           let packed = g.packResult(blended: bm, outW: outW, outH: outH, W: W, hasHDR: hasHDR) {
+            sdr = packed.sdr; hdrRatio = packed.hdrRatio
+        } else {
+            let R = UnsafePointer(blendedImg!.ptr)
+            sdr.reserveCapacity(3)
             for c in 0..<3 {
-                sdr[c].withUnsafeMutableBufferPointer { sp in
+                var plane = [UInt16](unsafeUninitializedCapacity: opl) { _, count in count = opl }
+                plane.withUnsafeMutableBufferPointer { sp in
                     let D = sp.baseAddress!
                     parallelFor(outH) { y in
                         for x in 0..<outW { D[y * outW + x] = UInt16(min(max(R[c * cpl + y * W + x], 0), 1) * 65535 + 0.5) }
                     }
-                    if hasHDR {
-                        hdrPlanes[c].withUnsafeMutableBufferPointer { hp in
-                            let H16 = hp.baseAddress!
-                            parallelFor(outH) { y in
-                                var rowF = [Float](repeating: 0, count: outW)
-                                let base = y * outW
-                                for x in 0..<outW {
-                                    let sl = tfDecode(Float(D[base + x]) / 65535)
-                                    let ratio = exp2f(max(R[3 * cpl + y * W + x], 0))
-                                    rowF[x] = min(max((sl + hdrEps) * ratio - hdrEps, sl), 65504)
-                                }
-                                rowF.withUnsafeMutableBufferPointer { rp in
-                                    var srcV = vImage_Buffer(data: rp.baseAddress!, height: 1, width: vImagePixelCount(outW), rowBytes: outW * 4)
-                                    var dstV = vImage_Buffer(data: H16 + base, height: 1, width: vImagePixelCount(outW), rowBytes: outW * 2)
-                                    vImageConvert_PlanarFtoPlanar16F(&srcV, &dstV, 0)
-                                }
-                            }
+                }
+                sdr.append(plane)
+                madviseFree(UnsafeRawPointer(R + c * cpl), bytes: cpl * 4)
+            }
+            if hasHDR {
+                var ratio = [UInt16](unsafeUninitializedCapacity: opl) { _, count in count = opl }
+                ratio.withUnsafeMutableBufferPointer { hp in
+                    let H16 = hp.baseAddress!
+                    parallelFor(outH) { y in
+                        var rowF = [Float](repeating: 0, count: outW)
+                        for x in 0..<outW { rowF[x] = min(max(R[3 * cpl + y * W + x], 0), 65504) }
+                        rowF.withUnsafeMutableBufferPointer { rp in
+                            var srcV = vImage_Buffer(data: rp.baseAddress!, height: 1, width: vImagePixelCount(outW), rowBytes: outW * 4)
+                            var dstV = vImage_Buffer(data: H16 + y * outW, height: 1, width: vImagePixelCount(outW), rowBytes: outW * 2)
+                            vImageConvert_PlanarFtoPlanar16F(&srcV, &dstV, 0)
                         }
                     }
                 }
+                hdrRatio = ratio
+                madviseFree(UnsafeRawPointer(R + 3 * cpl), bytes: cpl * 4)
             }
         }
-        blended = nil   // 释放
-        let hdr: [[UInt16]]? = hasHDR ? hdrPlanes : nil
-        hdrPlanes = []
+        blendedImg = nil   // 释放
 
         // 元数据取最靠近全景中心的那张
         var refIdx = 0, bestDist = Double.infinity
@@ -1031,7 +1074,7 @@ final class Stitcher {
         }
         try checkCancel()
         log(L10n.t("生成预览", "Generating preview"), 0.95)
-        let result = StitchResult(width: outW, height: outH, sdr: sdr, hdr: hdr, mask: mask,
+        let result = StitchResult(width: outW, height: outH, sdr: sdr, hdrRatio: hdrRatio, mask: mask,
                                   properties: frames[refIdx].meta.properties,
                                   sourceURL: frames[0].url)
         result.skipped = skippedNames

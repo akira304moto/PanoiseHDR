@@ -222,6 +222,14 @@ struct SidebarView: View {
                         .padding(.vertical, 10)
                         .disabled(model.phase == .running)
                     }
+
+                    SettingsSection(L10n.t("性能", "Performance")) {
+                        SettingsRow(L10n.t("节能模式", "Power Saving")) {
+                            GlassSwitch(isOn: $model.ecoMode, label: L10n.t("节能模式", "Power Saving"))
+                        }
+                        .disabled(model.phase == .running)
+                        SettingsHint(L10n.t("优先调用能效核心处理，大幅降低发热与功耗，耗时略长。", "Runs primarily on Efficiency Cores to reduce heat and power draw, with slightly longer stitching time."))
+                    }
                 }
                 // 滑块展开 / 收起时，下面的设置项跟着平滑移动
                 .animation(reduceMotion ? .easeInOut(duration: 0.2) : .snappy(duration: 0.3), value: model.exposureOptimize)

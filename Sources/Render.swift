@@ -503,54 +503,56 @@ final class MultiBandBlender {
     }
 
     private func feedGPU(_ gpu: GPUResampler, data: MTLBuffer, mask: MTLBuffer, rect: IRect) -> Bool {
-        guard gBufs.allSatisfy({ $0.mtl != nil }), mBufs.allSatisfy({ $0.mtl != nil }),
-              acc.allSatisfy({ $0?.mtl != nil }), wsum.allSatisfy({ $0?.mtl != nil }),
-              let cb = gpu.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return false }
-        var ended = false
-        defer { if !ended { enc.endEncoding() } }
-        struct PyrP { var w, h, w2, h2, srcPlane, dstPlane: Int32 }
-        struct PyrAccP { var pw, ph, ws, hs, ox, oy, LW, LP, gPlane, uPlane, last: Int32 }
-        let nc = channels
-        let tg = MTLSize(width: 16, height: 16, depth: 1)
-        var G = data, M = mask
-        var pw = rect.w, ph = rect.h
-        for l in 0...levels {
-            let pl = pw * ph, pw2 = (pw + 1) / 2, ph2 = (ph + 1) / 2, pl2 = pw2 * ph2
-            let ox = rect.x0 >> l, oy = rect.y0 >> l, LW = dims[l].w, LP = dims[l].w * dims[l].h
-            let nextG = gBufs[l % 2].mtl!, nextM = mBufs[l % 2].mtl!
-            let A = acc[l]!.mtl!, WS = wsum[l]!.mtl!
-            if l < levels {
-                // 下一层 G（全部通道）
-                var p = PyrP(w: Int32(pw), h: Int32(ph), w2: Int32(pw2), h2: Int32(ph2), srcPlane: Int32(pl), dstPlane: Int32(pl2))
-                enc.setComputePipelineState(gpu.pyrDownP)
-                enc.setBytes(&p, length: MemoryLayout<PyrP>.stride, index: 0)
-                enc.setBuffer(G, offset: 0, index: 1); enc.setBuffer(nextG, offset: 0, index: 2)
-                enc.dispatchThreads(MTLSize(width: pw2, height: ph2, depth: nc), threadsPerThreadgroup: tg)
+        autoreleasepool {
+            guard gBufs.allSatisfy({ $0.mtl != nil }), mBufs.allSatisfy({ $0.mtl != nil }),
+                  acc.allSatisfy({ $0?.mtl != nil }), wsum.allSatisfy({ $0?.mtl != nil }),
+                  let cb = gpu.queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else { return false }
+            var ended = false
+            defer { if !ended { enc.endEncoding() } }
+            struct PyrP { var w, h, w2, h2, srcPlane, dstPlane: Int32 }
+            struct PyrAccP { var pw, ph, ws, hs, ox, oy, LW, LP, gPlane, uPlane, last: Int32 }
+            let nc = channels
+            let tg = MTLSize(width: 16, height: 16, depth: 1)
+            var G = data, M = mask
+            var pw = rect.w, ph = rect.h
+            for l in 0...levels {
+                let pl = pw * ph, pw2 = (pw + 1) / 2, ph2 = (ph + 1) / 2, pl2 = pw2 * ph2
+                let ox = rect.x0 >> l, oy = rect.y0 >> l, LW = dims[l].w, LP = dims[l].w * dims[l].h
+                let nextG = gBufs[l % 2].mtl!, nextM = mBufs[l % 2].mtl!
+                let A = acc[l]!.mtl!, WS = wsum[l]!.mtl!
+                if l < levels {
+                    // 下一层 G（全部通道）
+                    var p = PyrP(w: Int32(pw), h: Int32(ph), w2: Int32(pw2), h2: Int32(ph2), srcPlane: Int32(pl), dstPlane: Int32(pl2))
+                    enc.setComputePipelineState(gpu.pyrDownP)
+                    enc.setBytes(&p, length: MemoryLayout<PyrP>.stride, index: 0)
+                    enc.setBuffer(G, offset: 0, index: 1); enc.setBuffer(nextG, offset: 0, index: 2)
+                    enc.dispatchThreads(MTLSize(width: pw2, height: ph2, depth: nc), threadsPerThreadgroup: tg)
+                }
+                var ap = PyrAccP(pw: Int32(pw), ph: Int32(ph), ws: Int32(pw2), hs: Int32(ph2), ox: Int32(ox), oy: Int32(oy),
+                                 LW: Int32(LW), LP: Int32(LP), gPlane: Int32(pl), uPlane: Int32(pl2), last: l == levels ? 1 : 0)
+                enc.setComputePipelineState(gpu.pyrUpAccumP)
+                enc.setBytes(&ap, length: MemoryLayout<PyrAccP>.stride, index: 0)
+                enc.setBuffer(G, offset: 0, index: 1)
+                enc.setBuffer(l < levels ? nextG : G, offset: 0, index: 2)
+                enc.setBuffer(M, offset: 0, index: 3)
+                enc.setBuffer(A, offset: 0, index: 4); enc.setBuffer(WS, offset: 0, index: 5)
+                enc.dispatchThreads(MTLSize(width: pw, height: ph, depth: nc), threadsPerThreadgroup: tg)
+                if l < levels {
+                    var p = PyrP(w: Int32(pw), h: Int32(ph), w2: Int32(pw2), h2: Int32(ph2), srcPlane: Int32(pl), dstPlane: Int32(pl2))
+                    enc.setComputePipelineState(gpu.pyrDownP)
+                    enc.setBytes(&p, length: MemoryLayout<PyrP>.stride, index: 0)
+                    enc.setBuffer(M, offset: 0, index: 1); enc.setBuffer(nextM, offset: 0, index: 2)
+                    enc.dispatchThreads(MTLSize(width: pw2, height: ph2, depth: 1), threadsPerThreadgroup: tg)
+                    G = nextG; M = nextM
+                    pw = pw2; ph = ph2
+                }
             }
-            var ap = PyrAccP(pw: Int32(pw), ph: Int32(ph), ws: Int32(pw2), hs: Int32(ph2), ox: Int32(ox), oy: Int32(oy),
-                             LW: Int32(LW), LP: Int32(LP), gPlane: Int32(pl), uPlane: Int32(pl2), last: l == levels ? 1 : 0)
-            enc.setComputePipelineState(gpu.pyrUpAccumP)
-            enc.setBytes(&ap, length: MemoryLayout<PyrAccP>.stride, index: 0)
-            enc.setBuffer(G, offset: 0, index: 1)
-            enc.setBuffer(l < levels ? nextG : G, offset: 0, index: 2)
-            enc.setBuffer(M, offset: 0, index: 3)
-            enc.setBuffer(A, offset: 0, index: 4); enc.setBuffer(WS, offset: 0, index: 5)
-            enc.dispatchThreads(MTLSize(width: pw, height: ph, depth: nc), threadsPerThreadgroup: tg)
-            if l < levels {
-                var p = PyrP(w: Int32(pw), h: Int32(ph), w2: Int32(pw2), h2: Int32(ph2), srcPlane: Int32(pl), dstPlane: Int32(pl2))
-                enc.setComputePipelineState(gpu.pyrDownP)
-                enc.setBytes(&p, length: MemoryLayout<PyrP>.stride, index: 0)
-                enc.setBuffer(M, offset: 0, index: 1); enc.setBuffer(nextM, offset: 0, index: 2)
-                enc.dispatchThreads(MTLSize(width: pw2, height: ph2, depth: 1), threadsPerThreadgroup: tg)
-                G = nextG; M = nextM
-                pw = pw2; ph = ph2
-            }
+            enc.endEncoding()
+            ended = true
+            cb.commit()
+            cb.waitUntilCompleted()
+            return cb.status == .completed
         }
-        enc.endEncoding()
-        ended = true
-        cb.commit()
-        cb.waitUntilCompleted()
-        return cb.status == .completed
     }
 
     func feed(data: UnsafePointer<Float>, mask: UnsafePointer<Float>, rect: IRect) {
@@ -602,6 +604,12 @@ final class MultiBandBlender {
     func result() -> (SharedFloats, SharedFloats) {
         let nc = channels
         release()
+        if let g = GPUExtra.shared,
+           g.reconstructPyramid(acc: acc, wsum: wsum, dims: dims, levels: levels, channels: nc) {
+            let cur = acc[0]!, cover = wsum[0]!
+            acc = []; wsum = []
+            return (cur, cover)
+        }
         for l in 0...levels {
             let n = dims[l].w * dims[l].h
             let A = acc[l]!.ptr, WS = wsum[l]!.ptr

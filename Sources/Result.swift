@@ -19,7 +19,7 @@ func floatToHalf(_ src: [Float]) -> [UInt16] {
 final class StitchResult: @unchecked Sendable {
     let width: Int, height: Int
     let sdr: [[UInt16]]          // Display P3 编码值，16 位
-    let hdr: [[UInt16]]?         // 扩展线性 Display P3，半精度
+    let hdrRatio: [UInt16]?      // 单通道 HDR/SDR 亮度比（log2，半精度）
     let mask: [UInt8]            // 255 = 有图像
     let properties: [String: Any]
     let sourceURL: URL
@@ -75,7 +75,7 @@ final class StitchResult: @unchecked Sendable {
     /// 本次实际使用的投影（自动模式下为自动选出的那一种）
     var projectionName = ""
 
-    var hasHDR: Bool { hdr != nil }
+    var hasHDR: Bool { hdrRatio != nil }
     var full: IRect { IRect(x0: 0, y0: 0, x1: width, y1: height) }
     /// 旋转校正后的输出画面尺寸（旋转后内容的外接框）；angle = 0 时即原画布
     func frameSize(angle: Double) -> (w: Int, h: Int) {
@@ -94,15 +94,15 @@ final class StitchResult: @unchecked Sendable {
                                shift: sh, shiftVersion: ver)
     }
 
-    init(width: Int, height: Int, sdr: [[UInt16]], hdr: [[UInt16]]?, mask: [UInt8], properties: [String: Any], sourceURL: URL) {
+    init(width: Int, height: Int, sdr: [[UInt16]], hdrRatio: [UInt16]?, mask: [UInt8], properties: [String: Any], sourceURL: URL) {
         self.width = width; self.height = height
-        self.sdr = sdr; self.hdr = hdr; self.mask = mask
+        self.sdr = sdr; self.hdrRatio = hdrRatio; self.mask = mask
         self.properties = properties; self.sourceURL = sourceURL
         autoCrop = StitchResult.computeAutoCrop(mask: mask, w: width, h: height)
 
         // 预览：长边约 3000 px，面积平均下采样，透明区域保留 alpha
         let f = max(1, Int(ceil(Double(max(width, height)) / 3000)))
-        let p = StitchResult.render(sdr: sdr, hdr: hdr, mask: mask, width: width,
+        let p = StitchResult.render(sdr: sdr, hdrRatio: hdrRatio, mask: mask, width: width,
                                     region: IRect(x0: 0, y0: 0, x1: width / f * f, y1: height / f * f), factor: f)
         previewW = p.w; previewH = p.h
         previewMask = p.coverage
@@ -113,18 +113,18 @@ final class StitchResult: @unchecked Sendable {
     }
 
     /// 按 factor×factor 面积平均渲染画布的一块区域（SDR 16 位、HDR 浮点，均预乘 alpha），生成预览
-    private static func render(sdr: [[UInt16]], hdr: [[UInt16]]?, mask: [UInt8], width: Int, region r: IRect, factor f: Int)
+    private static func render(sdr: [[UInt16]], hdrRatio: [UInt16]?, mask: [UInt8], width: Int, region r: IRect, factor f: Int)
         -> (sdr: CGImage, hdr: CGImage?, coverage: [Float], w: Int, h: Int, sdrBuf: [UInt16], hdrBuf: [Float]) {
         let pw = max(1, r.w / f), ph = max(1, r.h / f)
         var cov = [Float](repeating: 0, count: pw * ph)
         var sdrBuf = [UInt16](repeating: 0, count: pw * ph * 4)
-        var hdrBuf: [Float] = hdr != nil ? [Float](repeating: 0, count: pw * ph * 4) : []
+        var hdrBuf: [Float] = hdrRatio != nil ? [Float](repeating: 0, count: pw * ph * 4) : []
         let inv = 1 / Float(f * f)
         cov.withUnsafeMutableBufferPointer { cp in
         sdrBuf.withUnsafeMutableBufferPointer { sp in
         hdrBuf.withUnsafeMutableBufferPointer { hp in
             // 空数组的 baseAddress 不一定为 nil，必须按是否有 HDR 判断
-            let C = cp.baseAddress!, S = sp.baseAddress!, Hh = hdr != nil ? hp.baseAddress : nil
+            let C = cp.baseAddress!, S = sp.baseAddress!, Hh = hdrRatio != nil ? hp.baseAddress : nil
             parallelFor(ph) { y in
                 for x in 0..<pw {
                     var a: Float = 0, rr: Float = 0, g: Float = 0, b: Float = 0
@@ -133,9 +133,14 @@ final class StitchResult: @unchecked Sendable {
                         let i = (r.y0 + y * f + dy) * width + r.x0 + x * f + dx
                         if mask[i] == 0 { continue }
                         a += 1
-                        rr += Float(sdr[0][i]); g += Float(sdr[1][i]); b += Float(sdr[2][i])
-                        if let hdr {
-                            hr += halfToFloat(hdr[0][i]); hg += halfToFloat(hdr[1][i]); hb += halfToFloat(hdr[2][i])
+                        let s0 = Float(sdr[0][i]), s1 = Float(sdr[1][i]), s2 = Float(sdr[2][i])
+                        rr += s0; g += s1; b += s2
+                        if let hdrRatio {
+                            let ratio = exp2f(max(0, halfToFloat(hdrRatio[i])))
+                            let l0 = tfDecode(s0 / 65535), l1 = tfDecode(s1 / 65535), l2 = tfDecode(s2 / 65535)
+                            hr += min(max((l0 + hdrOffset) * ratio - hdrOffset, l0), 65504)
+                            hg += min(max((l1 + hdrOffset) * ratio - hdrOffset, l1), 65504)
+                            hb += min(max((l2 + hdrOffset) * ratio - hdrOffset, l2), 65504)
                         }
                     } }
                     let o = y * pw + x
@@ -150,7 +155,7 @@ final class StitchResult: @unchecked Sendable {
             }
         } } }
         return (makeImage16(sdrBuf, w: pw, h: ph, colorSpace: displayP3, alpha: true)!,
-                hdr != nil ? makeImageF(hdrBuf, w: pw, h: ph, colorSpace: linearP3) : nil, cov, pw, ph, sdrBuf, hdrBuf)
+                hdrRatio != nil ? makeImageF(hdrBuf, w: pw, h: ph, colorSpace: linearP3) : nil, cov, pw, ph, sdrBuf, hdrBuf)
     }
 
     /// 不透明边界内的默认裁剪：在下采样掩码上（单元格须完全被覆盖）按宽度优先求内接矩形
@@ -283,7 +288,7 @@ final class StitchResult: @unchecked Sendable {
         // 增益图（半分辨率，2×2 平均，自己生成）：G = log2((HDR + ε) / (SDR + ε))，ε 与合成时的 hdrOffset 相同，
         // 所以 G 就是合成时融合的 HDR/SDR 比值本身，平滑；见 makeISOGainMap。SDR、HDR 都先转线性再平均，纹理处比值不偏。
         var gainAux: [String: Any]?
-        if let hdr {
+        if let hdrRatio {
             let w2 = (w + 1) / 2, h2 = (h + 1) / 2
             var G = [Float](repeating: .nan, count: w2 * h2), peak = [Float](repeating: 0, count: w2 * h2)
             G.withUnsafeMutableBufferPointer { gp in peak.withUnsafeMutableBufferPointer { pp in
@@ -296,15 +301,23 @@ final class StitchResult: @unchecked Sendable {
                             let yy = min(2 * y + dy, h - 1), xx = min(2 * x + dx, w - 1)
                             if rotated {
                                 guard let t = rot.tap(r.x0 + xx, r.y0 + yy) else { continue }
-                                s += SIMD3(tfDecode(t.blend(self.sdr[0]) / 65535), tfDecode(t.blend(self.sdr[1]) / 65535), tfDecode(t.blend(self.sdr[2]) / 65535))
-                                hv += SIMD3(t.blendHalf(hdr[0]), t.blendHalf(hdr[1]), t.blendHalf(hdr[2]))
+                                let sl = SIMD3(tfDecode(t.blend(self.sdr[0]) / 65535), tfDecode(t.blend(self.sdr[1]) / 65535), tfDecode(t.blend(self.sdr[2]) / 65535))
+                                let ratio = exp2f(max(0, t.blendHalf(hdrRatio)))
+                                s += sl
+                                hv += SIMD3(min(max((sl.x + hdrOffset) * ratio - hdrOffset, sl.x), 65504),
+                                            min(max((sl.y + hdrOffset) * ratio - hdrOffset, sl.y), 65504),
+                                            min(max((sl.z + hdrOffset) * ratio - hdrOffset, sl.z), 65504))
                                 n += 1
                                 continue
                             }
                             let i = (r.y0 + yy) * self.width + r.x0 + xx
                             guard self.mask[i] != 0 else { continue }
-                            s += SIMD3(tfDecode(Float(self.sdr[0][i]) / 65535), tfDecode(Float(self.sdr[1][i]) / 65535), tfDecode(Float(self.sdr[2][i]) / 65535))
-                            hv += SIMD3(halfToFloat(hdr[0][i]), halfToFloat(hdr[1][i]), halfToFloat(hdr[2][i]))
+                            let sl = SIMD3(tfDecode(Float(self.sdr[0][i]) / 65535), tfDecode(Float(self.sdr[1][i]) / 65535), tfDecode(Float(self.sdr[2][i]) / 65535))
+                            let ratio = exp2f(max(0, halfToFloat(hdrRatio[i])))
+                            s += sl
+                            hv += SIMD3(min(max((sl.x + hdrOffset) * ratio - hdrOffset, sl.x), 65504),
+                                        min(max((sl.y + hdrOffset) * ratio - hdrOffset, sl.y), 65504),
+                                        min(max((sl.z + hdrOffset) * ratio - hdrOffset, sl.z), 65504))
                             n += 1
                         } }
                         guard n > 0 else { continue }

@@ -35,7 +35,7 @@ swift Tools/MakeIcon.swift Resources/AppIcon.icns
 
 1. 将照片或包含照片的文件夹拖入主窗口（或拖到 Dock 图标上、点击工具栏「+」）。
 
-2. 在左侧栏选择投影方式（自动 / 平面 / 柱面 / 球面）、输出分辨率及处理选项（渲染前校正、曝光复原、消除色彩断层），点击「合成全景」或直接按 `Return`。照片间的曝光与色彩差异始终自动匹配。
+2. 在左侧栏选择投影方式（自动 / 平面 / 柱面 / 球面）、输出分辨率、处理选项（渲染前校正、曝光复原、消除色彩断层）以及「性能 → 节能模式」（默认关闭；开启后以 background QoS 运行拼接与导出，优先调度到 Apple Silicon 能效核心以大幅降低发热与功耗），点击「合成全景」或直接按 `Return`。照片间的曝光与色彩差异始终自动匹配。
 
 3. 合成过程中按钮切换为「停止合成」。
 
@@ -184,9 +184,9 @@ swift Tools/MakeIcon.swift Resources/AppIcon.icns
 
 * 融合前对每张图的接缝掩膜做两遍盒式模糊羽化（半径约 `10 px` 并随输出比例缩放，渐变带约 `20 px`），避免细密水波纹理在最细金字塔层出现硬切接缝。
 
-### 7. GPU 多频段融合与去色带（`Render.swift` / `GPU.swift` / `Deband.swift`）
+### 7. GPU 多频段融合与去色带（`Render.swift` / `GPU.swift` / `GPUExtra.swift` / `Deband.swift`）
 
-* **Metal GPU 加速**：逐像素投影反算、视差位移、双三次重采样、曝光增益、接缝归属与**最多 11 层拉普拉斯金字塔多频段融合**均在 Metal 计算着色器上完成，同步融合 SDR 三通道与单通道 log2 HDR/SDR 亮度比；源图与累加缓冲使用 CPU/GPU 共享内存免拷贝。无可用 GPU 时自动回退至算法完全一致的 CPU 实现。
+* **Metal GPU 加速**：逐像素投影反算、视差位移、双三次重采样、曝光增益、接缝归属、**最多 11 层拉普拉斯金字塔多频段融合与重建**，以及金字塔 Lucas–Kanade 稠密光流、竖直高斯模糊、补洞、接缝掩膜羽化、分块 HDR/SDR 亮度比计算与结果打包均在 Metal 计算着色器上完成；源图与累加缓冲使用 CPU/GPU 共享内存免拷贝。无可用 GPU 时自动回退至算法完全一致的 CPU 实现。
 
 * **可选平坦区去色带（`Deband.swift`，默认关闭）**：
 
@@ -226,6 +226,8 @@ swift Tools/MakeIcon.swift Resources/AppIcon.icns
 | **HEIC / JPEG 体积比** | 76% | 80% | 79% | 74% | 72% | 65% | 67% | 
 
 ## 内存控制与调试变量
+
+* **分块流式解码与峰值内存优化**：源照片通过分块渲染（`renderTiles`）流式生成全分辨率灰度与低清 RGB，避免分配整张平面缓冲；`StitchResult` 改为仅存单通道半精度 `log2` HDR/SDR 亮度比（预览与增益图导出时按需还原），大幅降低 HDR 结果内存占用；中间接缝、光流与覆盖率缓冲用毕即释放，结果打包按平面调用 `madvise(MADV_FREE)`，且 CoreImage/Metal 派发均以 `autoreleasepool` 及时回收临时对象。
 
 * **大块内存即时回收**：`Info.plist` 通过 `LSEnvironment` 配置 `MallocLargeCache=0`，防止系统分配器在全分辨率合成后将释放的数 GB 图像平面与金字塔缓存常驻进程内存（`build.sh` 会自动执行 `lsregister -f` 刷新该配置）。
 
@@ -270,6 +272,7 @@ PanoiseHDR/
 │   ├── Seams.swift           # 动态规划接缝寻优与掩膜羽化
 │   ├── Render.swift          # 多频段拉普拉斯金字塔融合与 CPU 渲染路径
 │   ├── GPU.swift             # Metal 计算着色器（重采样、曝光增益与金字塔融合）
+│   ├── GPUExtra.swift        # 扩展 Metal 着色器（光流、补洞、羽化、金字塔重建与结果打包）
 │   ├── Deband.swift          # 平坦区域去色带算法
 │   ├── CropSolver.swift      # 直方图栈法最优矩形求解、锁边与旋转几何映射
 │   ├── Stitcher.swift        # 全景拼接总调度管线与参数定义

@@ -187,6 +187,7 @@ final class AppModel: ObservableObject {
         if let v = Prefs.string("bitDepth"), let b = OutputBitDepth(rawValue: v) { bitDepth = b }
         if let v = Prefs.double("quality") { quality = min(0.95, max(0.3, v)) }
         if let v = Prefs.bool("preAdjust") { preAdjust = v }
+        if let v = Prefs.bool("ecoMode") { ecoMode = v }
         updateTransparency()
     }
 
@@ -215,6 +216,8 @@ final class AppModel: ObservableObject {
     }
     // 导出质量按 JPEG 标定，HEIC 自动换算为画质相同的编码器质量（见 OutputFormat.encoderQuality）
     @Published var quality: Double = 0.8 { didSet { Prefs.set(quality, "quality") } }
+    /// 节能模式：默认关闭；开启后以 background QoS 运行，优先调度到 Apple Silicon 能效核心（E-Core）
+    @Published var ecoMode = false { didSet { Prefs.set(ecoMode, "ecoMode") } }
 
     // 运行状态
     @Published var phase: Phase = .idle
@@ -617,14 +620,16 @@ final class AppModel: ObservableObject {
         opt.exposureRecovery = exposureOptimize
         opt.lightStrength = Float(lightStrength)
         opt.surfaceStrength = Float(surfaceStrength)
+        opt.ecoMode = ecoMode
         let preAdjustOn = preAdjust
+        let priority: TaskPriority = ecoMode ? .background : .userInitiated
         phase = .running; progress = 0; log = []; stage = L10n.t("准备中", "Preparing"); result = nil; lastExport = nil
         let start = Date()
         let flag = CancelFlag()
         runFlag = flag
         let waits = WaitClock()   // 与 Stitcher 共用：等用户确认 / 校正的时间不计入耗时
         let previousTask = runTask
-        runTask = Task.detached(priority: .userInitiated) {
+        runTask = Task.detached(priority: priority) {
             _ = await previousTask?.result
             if flag.isSet { return }
             let stitcher = Stitcher(urls: urls, options: opt, waitClock: waits) { msg, p in
@@ -1017,8 +1022,9 @@ final class AppModel: ObservableObject {
         let flag = CancelFlag()
         exportFlag = flag
         let c = crop, ang = angle, ten = tenBit, q = quality, f = format
+        let priority: TaskPriority = ecoMode ? .background : .userInitiated
         // writePanorama 会在 .itemReplacementDirectory 完成编码、确认非隐藏后原子替换到 url
-        Task.detached(priority: .userInitiated) {
+        Task.detached(priority: priority) {
             let fm = FileManager.default
             do {
                 try r.export(crop: c, angle: ang, to: url, format: f, tenBit: ten, quality: q, isCancelled: { flag.isSet })

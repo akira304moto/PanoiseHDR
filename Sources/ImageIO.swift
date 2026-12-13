@@ -98,11 +98,13 @@ func renderTiles(_ image: CIImage, colorSpace: CGColorSpace, scale: Double = 1, 
         var y0 = 0
         while y0 < h {
             let th = min(tileH, h - y0)
-            // CoreImage 坐标原点在左下；render(toBitmap:) 的行序为自上而下（已验证）
-            sharedCIContext.render(img, toBitmap: R, rowBytes: w * 16,
-                                   bounds: CGRect(x: 0, y: h - y0 - th, width: w, height: th),
-                                   format: .RGBAf, colorSpace: colorSpace)
-            body(y0, th, R, w)
+            autoreleasepool {
+                // CoreImage 坐标原点在左下；render(toBitmap:) 的行序为自上而下（已验证）
+                sharedCIContext.render(img, toBitmap: R, rowBytes: w * 16,
+                                       bounds: CGRect(x: 0, y: h - y0 - th, width: w, height: th),
+                                       format: .RGBAf, colorSpace: colorSpace)
+                body(y0, th, R, w)
+            }
             y0 += th
         }
     }

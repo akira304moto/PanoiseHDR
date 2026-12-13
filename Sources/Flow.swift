@@ -151,6 +151,7 @@ func computeDisplacementFields(maps: [WarpMap], boxes: [IRect], canvas: IRect, s
 
 /// 稠密光流（金字塔 Lucas–Kanade）：返回 (u, v, 结构张量最小特征值)，使 I1(x + u, y + v) ≈ I0(x, y)，单位为网格像素
 private func rawFlow(_ I0: [Float], _ V0: [Float], _ I1: [Float], _ V1: [Float], w: Int, h: Int) -> ([Float], [Float], [Float]) {
+    if let g = GPUExtra.shared, let r = g.rawFlow(I0, V0, I1, V1, w: w, h: h) { return r }
     // 金字塔
     var levels: [(w: Int, h: Int, i0: [Float], v0: [Float], i1: [Float], v1: [Float])] = [(w, h, I0, V0, I1, V1)]
     while levels.count < 6 {
@@ -593,6 +594,7 @@ func flowConfidence(_ I0: [Float], _ V0: [Float], _ I1: [Float], _ V1: [Float], 
 /// 只沿竖直方向的高斯模糊（边界截断并归一化），窗口半径最多 maxRadius 行：
 /// 远处的塔与下方很远的前景楼不会互相混合，而楼边附近（树叶遮挡处）的位移仍被充分平均
 private func verticalBlur(_ a: [Float], w: Int, h: Int, sigma: Float, maxRadius: Int = 500) -> [Float] {
+    if let g = GPUExtra.shared, let r = g.verticalBlur(a, w: w, h: h, sigma: sigma, maxRadius: maxRadius) { return r }
     guard w > 0, h > 0, sigma > 0 else { return a }
     let r = min(Int(ceil(3 * sigma)), maxRadius)
     var k = [Float](repeating: 0, count: 2 * r + 1)
